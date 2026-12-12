@@ -888,3 +888,13 @@ Step 8 (RoundTwo, the first user) is done in RoundTwo's session, so the
 plan stays In implementation until its Done when holds. RoundTwo pins
 libmsdf through libcontrols, which takes 0.7.0 in a minor release of its
 own (Rule 5.5).
+
+## 2026-12-12 16:57 EST — frame cost (draft plan)
+
+Plan: docs/design/20261212_01_FRAME_COST_PLAN.md, drafted at the owner's
+request after Felt's board took about 1.2 s of GPU time a frame on a Galaxy
+S23 (the full-screen shader visits every command at every pixel). It
+proposes measurement first, then bounds folded into each command's clip,
+culling and screen-tile binning with compositing kept exact, a quads
+prototype only as a fallback, and caches only where measured. No code until
+the owner approves it.
