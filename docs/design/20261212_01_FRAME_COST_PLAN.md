@@ -473,3 +473,37 @@ On the M4 the evaluations divided by the GPU time give 9.8 to 10.7 G
 evaluations a second (section 2's S23 figure is 1.17 G). CPU per frame on
 the M4 (draw, flush and `lower_with`, release): 500 to 1,454 us, of which
 `lower_with` is 1 to 8 us.
+
+## Amendment — 2026-12-13 00:10 EST: section 11, steps 3 to 5 on the Mac
+
+The desktop half of steps 3 to 5. The S23 half (GPU times at each step,
+both tile sizes, on Felt's ad-debug build) is to be added by the owner;
+until then the S23 parts of steps 3 and 5's **Done when:** do not hold.
+Evidence: `out/frame_cost/20261212_05_step3_felt/`, `_07_step4_felt/`,
+`_08_step5_felt/` (with `vulkan/`), the app renders in `_03`, `_04`,
+`_06` and `_09`, and `out/frame_cost/log.md`.
+
+Felt at 95aad29 (the same five screens as the step 1 amendment, dumped
+again at each step), 1080 x 2316 px at scale 2.8125. libmsdf at 39932ec
+(step 3), 16105ce (step 4) and e93a980 (step 5). Model figures from
+`frame_cost` on the step 4 dumps; GPU time from `frame_time` (Apple M4,
+Metal, median of 30 frames at step 3 and of 60 at step 5):
+
+| Screen | Commands | Culled | In bounds (G) | Tiles 16 (G) | Tiles 32 (G) | M4 step 1 (ms) | M4 step 3 (ms) | M4 T=16 (ms) | M4 T=32 (ms) | S23 step 3 (ms) | S23 T=16 (ms) | S23 T=32 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Board at hex 11 | 271 | 0 | 0.027 | 0.031 | 0.035 | 53.3 | 11.99 | 2.79 | 2.12 | to be added | to be added | to be added |
+| Counting area, step 5 checked | 503 | 0 | 0.024 | 0.031 | 0.036 | 88.2 | 20.58 | 1.77 | 1.81 | to be added | to be added | to be added |
+| Hex Intro | 197 | 0 | 0.023 | 0.027 | 0.031 | 35.5 | 8.90 | 1.77 | 1.80 | to be added | to be added | to be added |
+| Table, hand 1, betting | 215 | 0 | 0.015 | 0.018 | 0.022 | 39.2 | 9.15 | 1.22 | 1.25 | to be added | to be added | to be added |
+| Table, counting area (the deck view) | 468 | 0 | 0.020 | 0.025 | 0.031 | 80.1 | 19.11 | 1.62 | 1.67 | to be added | to be added | to be added |
+
+Step 4 changed no GPU time: lowering culled nothing on these screens. The
+board's 11 commands the model counted as empty lie wholly above the
+screen, which lowering does not know (CHANGES.md, step 4), so step 4's
+**Done when:** (260 or fewer) does not hold. The tiled renderer draws
+the same pixels as the untiled one; untiled (`set_tile_px(0)`), step 5 is
+about 20% slower than step 3 on the M4 (board 14.31 ms, counting area
+checked 24.85, Hex Intro 10.57, table 10.98, deck view 23.08). CPU time
+of the render call, binning included: 81 to 121 us at T=16 and 34 to 52
+us at T=32 in the 60-frame run. Through MoltenVK (Vulkan on the M4) the
+step 5 times are 1.20 to 3.04 ms at T=16 and 1.21 to 2.92 ms at T=32.
