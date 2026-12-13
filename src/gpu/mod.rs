@@ -15,6 +15,7 @@
 
 pub mod blur;
 pub mod compute;
+mod tiles;
 
 pub use blur::{BlurPass, blur_params};
 pub use compute::MsdfCompute;
@@ -143,6 +144,9 @@ pub struct GpuSdfRenderer {
     max_cmds: u32,
     /// Lo-fi hook state: [distortion_amount_px, noise_scale].
     lofi: [f32; 2],
+    /// Screen tile edge in pixels, 0 for untiled
+    /// ([`GpuSdfRenderer::set_tile_px`]).
+    tile_px: u32,
     /// GPU timestamps around the render pass, once
     /// [`GpuSdfRenderer::enable_gpu_timing`] has turned them on.
     timing: Option<GpuTiming>,
@@ -281,7 +285,10 @@ impl GpuSdfRenderer {
         });
         let param_bank_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("param_bank"),
-            size: (crate::core::sdf::PARAM_BANK_CAPACITY as u64) * 16,
+            // The param bank's rows, then the frame's screen tiles
+            // (gpu/tiles.rs) in the same buffer, so no new binding.
+            size: (crate::core::sdf::PARAM_BANK_CAPACITY as u64) * 16
+                + (tiles::TILE_WORDS as u64) * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -508,6 +515,7 @@ impl GpuSdfRenderer {
             bind_group,
             max_cmds: MAX_DRAW_CMDS,
             lofi: [0.0, 0.0],
+            tile_px: tiles::DEFAULT_TILE_PX,
             timing: None,
         }
     }
@@ -586,6 +594,21 @@ impl GpuSdfRenderer {
     /// Phase 8; this is the Phase-5 plumbing.
     pub fn set_lofi(&mut self, amount: f32, scale: f32) {
         self.lofi = [amount, scale];
+    }
+
+    /// Set the screen tile edge in pixels (frame cost plan, section 6), or 0
+    /// to draw untiled. Each frame's commands are binned into square tiles
+    /// of this edge, and a pixel loops only over its tile's commands, in
+    /// draw order; the result is the same pixel for pixel. A frame whose
+    /// bins do not fit is binned at twice the edge, up to 256, and drawn
+    /// untiled past that. The default is 32.
+    pub fn set_tile_px(&mut self, tile_px: u32) {
+        self.tile_px = tile_px;
+    }
+
+    /// The screen tile edge set by [`GpuSdfRenderer::set_tile_px`].
+    pub fn tile_px(&self) -> u32 {
+        self.tile_px
     }
 
     /// The MSDF atlas texture (for compute-shader generation into regions).
@@ -831,7 +854,8 @@ impl GpuSdfRenderer {
         if params.is_empty() {
             return;
         }
-        let cap = (self.param_bank_buffer.size() as usize) / 16;
+        // The buffer's tail past the param bank holds the screen tiles.
+        let cap = crate::core::sdf::PARAM_BANK_CAPACITY;
         let clipped = if params.len() > cap {
             log::warn!(
                 "[sdf] upload_params: truncating {} → {} entries",
@@ -1159,6 +1183,21 @@ impl GpuSdfRenderer {
         uniforms.resolution = [width as f32, height as f32, scale, 0.0];
         uniforms.style_params = [self.lofi[0], self.lofi[1], 0.0, 0.0];
         uniforms.header = [count as u32, 0, 0, 0];
+        if let Some(bins) = tiles::bin(
+            &draws[..count],
+            width,
+            height,
+            scale,
+            self.lofi[0],
+            self.tile_px,
+        ) {
+            queue.write_buffer(
+                &self.param_bank_buffer,
+                u64::from(tiles::TILE_ROW) * 16,
+                bytemuck::cast_slice(&bins.words),
+            );
+            uniforms.header = [count as u32, tiles::TILE_ROW, bins.tile_px, 0];
+        }
         for (i, val) in int_bank.iter().take(16).enumerate() {
             uniforms.int_bank[i / 4][i % 4] = *val;
         }

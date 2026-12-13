@@ -69,7 +69,9 @@ struct GpuUniforms {
     // Lo-fi hook: [distortion_amount_px, noise_scale, reserved, reserved]
     style_params: vec4<f32>,
     // Inlined from former separate storage buffers (GLES compat: max 4 storage)
-    header: vec4<u32>,    // .x = cmd_count
+    // .x = cmd_count; .y = the param bank row the screen tiles start at;
+    // .z = the tile edge in pixels, 0 when the frame is drawn untiled.
+    header: vec4<u32>,
     anim_bank: array<Anim, 32>,
     texture_bank: array<GpuTexture, 8>,
 };
@@ -115,6 +117,18 @@ struct GpuTexture {
 // endpoint (B.xy), per-corner slab radii, future lo-fi per-instance
 // parameters. Indexed by bitcast<u32>(cmd.params.w).
 @group(0) @binding(12) var<storage, read> param_bank: array<vec4<f32>>;
+
+// The param bank's own rows. The buffer holds the frame's screen tiles after
+// them (gpu/tiles.rs), so the per-instance reads below are bounded by this,
+// not by arrayLength.
+const PARAM_BANK_ROWS: u32 = 4096u;
+
+// Word `w` of the screen tiles' array, which starts at param bank row
+// `uniforms.header.y`. Each word is a whole number stored as an f32.
+fn tile_word(w: u32) -> u32 {
+    let at = uniforms.header.y + w / 4u;
+    return u32(param_bank[at][w % 4u]);
+}
 
 // ── Vertex shader: full-screen triangle ──
 
@@ -373,9 +387,30 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // passes through unchanged.
     var result = vec4<f32>(0.0, 0.0, 0.0, 0.0);
 
-    let count = uniforms.header.x;
+    // Screen tiles (frame cost plan, section 6): when the frame is binned,
+    // loop only over this pixel's tile's commands, in draw order. A pixel
+    // off the grid loops over every command, as an untiled frame does.
+    var count = uniforms.header.x;
+    var list_at = 0u;
+    var tiled = false;
+    let tile_px = uniforms.header.z;
+    if tile_px != 0u {
+        let gw = tile_word(0u);
+        let gh = tile_word(1u);
+        let tile = floor(in.uv * max(uniforms.resolution.z, 1.0) / f32(tile_px));
+        if tile.x >= 0.0 && tile.y >= 0.0 && tile.x < f32(gw) && tile.y < f32(gh) {
+            let t = u32(tile.y) * gw + u32(tile.x);
+            list_at = tile_word(2u + 2u * t);
+            count = tile_word(3u + 2u * t);
+            tiled = true;
+        }
+    }
 
-    for (var i: u32 = 0u; i < count; i = i + 1u) {
+    for (var j: u32 = 0u; j < count; j = j + 1u) {
+        var i = j;
+        if tiled {
+            i = tile_word(list_at + j);
+        }
         let cmd = draw_cmds[i];
         let ty = u32(cmd.params.x);
 
@@ -407,7 +442,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let xform_idx = u32(cmd.xform.x);
         if xform_idx != 0u {
             let base = (xform_idx - 1u) * 2u;
-            if base + 1u < arrayLength(&param_bank) {
+            if base + 1u < PARAM_BANK_ROWS {
                 let row_ab_cd = param_bank[base];       // [a, b, c, d]
                 let row_txty = param_bank[base + 1u];   // [tx, ty, 0, 0]
                 let rel = effective_pixel - row_txty.xy;
@@ -461,7 +496,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 let half = cmd.size * 0.5;
                 let pidx = bitcast<u32>(cmd.params.w);
                 var radii = vec4<f32>(0.0);
-                if pidx < arrayLength(&param_bank) {
+                if pidx < PARAM_BANK_ROWS {
                     radii = param_bank[pidx];
                 }
                 d = sd_rounded_box_pc(p, half, radii);
@@ -494,7 +529,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 let a = cmd.pos;
                 var b = a;
                 let pidx = bitcast<u32>(cmd.params.w);
-                if pidx < arrayLength(&param_bank) {
+                if pidx < PARAM_BANK_ROWS {
                     b = param_bank[pidx].xy;
                 }
                 d = sd_segment(effective_pixel, a, b, cmd.params.y);
@@ -732,7 +767,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 var c2 = p3;
                 let wants_shadow = cmd.xform.y >= 0.5;
                 let pidx = bitcast<u32>(cmd.params.w);
-                if pidx < arrayLength(&param_bank) {
+                if pidx < PARAM_BANK_ROWS {
                     let ctrl = param_bank[pidx];
                     c1 = ctrl.xy;
                     c2 = ctrl.zw;
@@ -768,7 +803,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 let band = 1.0 + max(cmd.xform.z, 0.0);
                 let margin = select(band, band + 8.0, wants_shadow);
                 let q = effective_pixel;
-                if n > 0u && base + 2u * n <= arrayLength(&param_bank) &&
+                if n > 0u && base + 2u * n <= PARAM_BANK_ROWS &&
                    q.x >= cmd.pos.x - margin && q.x <= cmd.pos.x + cmd.size.x + margin &&
                    q.y >= cmd.pos.y - margin && q.y <= cmd.pos.y + cmd.size.y + margin {
                     d = sd_path_fill(q, base, n, band);

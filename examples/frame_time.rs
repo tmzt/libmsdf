@@ -2,14 +2,17 @@
 //! time of its render pass (frame cost plan,
 //! `docs/design/20261212_01_FRAME_COST_PLAN.md`, step 1).
 //!
-//! `cargo run --release --example frame_time -- [--frames N] [--png DIR] <dump>...`
+//! `cargo run --release --example frame_time -- [--frames N] [--tile T] [--png DIR] <dump>...`
 //!
 //! Each dump is rendered `N` times (default 30) into an `Rgba8Unorm` target
 //! of its size, cleared to transparent, with GPU timestamps around the pass
 //! when the adapter has `TIMESTAMP_QUERY`. It prints the median and minimum
-//! GPU time and the median wall time from submit to completion. With
+//! GPU time, the median wall time from submit to completion, and the median
+//! CPU time of the render call (binning and buffer writes included). With
 //! `--png DIR`, the last render of each dump is written to
-//! `DIR/<dump name>.png`.
+//! `DIR/<dump name>.png`. `--tile T` sets the renderer's screen tile edge
+//! (`GpuSdfRenderer::set_tile_px`; 0 draws untiled); without it the
+//! renderer's default is used.
 //!
 //! The dump's glyph table and atlas pixels are uploaded when it has them, so
 //! text samples the same atlas the app drew from.
@@ -21,7 +24,10 @@ use std::time::Instant;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 fn gpu() -> (wgpu::Device, wgpu::Queue, String) {
-    let instance = wgpu::Instance::default();
+    // WGPU_BACKEND picks the backend (vulkan needs wgpu's
+    // vulkan-portability feature on macOS); unset, the default.
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
@@ -102,6 +108,7 @@ fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
 fn main() {
     let mut frames = 30usize;
     let mut png_dir: Option<std::path::PathBuf> = None;
+    let mut tile: Option<u32> = None;
     let mut dumps = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -112,18 +119,25 @@ fn main() {
                     .and_then(|v| v.parse().ok())
                     .expect("--frames N")
             }
+            "--tile" => tile = Some(args.next().and_then(|v| v.parse().ok()).expect("--tile T")),
             "--png" => png_dir = Some(args.next().expect("--png DIR").into()),
             _ => dumps.push(a),
         }
     }
     if dumps.is_empty() {
-        eprintln!("usage: frame_time [--frames N] [--png DIR] <dump>...");
+        eprintln!("usage: frame_time [--frames N] [--tile T] [--png DIR] <dump>...");
         std::process::exit(2);
     }
     let (device, queue, adapter) = gpu();
-    println!("adapter: {adapter}; {frames} frames per dump");
-    println!("| Dump | Size | Commands | GPU median (ms) | GPU min (ms) | Wall median (ms) |");
-    println!("| --- | --- | ---: | ---: | ---: | ---: |");
+    let tile_note = match tile {
+        Some(t) => format!("tile {t}"),
+        None => "default tile".to_string(),
+    };
+    println!("adapter: {adapter}; {frames} frames per dump; {tile_note}");
+    println!(
+        "| Dump | Size | Commands | GPU median (ms) | GPU min (ms) | Wall median (ms) | CPU encode median (us) |"
+    );
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: |");
     for path in &dumps {
         let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let dump = FrameDump::from_bytes(&bytes).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -137,6 +151,9 @@ fn main() {
         };
         if !dump.glyph_table.is_empty() {
             sdf.upload_glyph_table(&queue, &dump.glyph_table);
+        }
+        if let Some(t) = tile {
+            sdf.set_tile_px(t);
         }
         let timed = sdf.enable_gpu_timing(&device, &queue);
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -156,10 +173,12 @@ fn main() {
         let view = tex.create_view(&Default::default());
         let mut gpu_ms = Vec::new();
         let mut wall_ms = Vec::new();
+        let mut cpu_us = Vec::new();
         for _ in 0..frames.max(1) {
             sdf.upload_chars(&queue, &dump.frame.char_buffer);
             sdf.upload_params(&queue, &dump.frame.param_bank);
             let mut enc = device.create_command_encoder(&Default::default());
+            let c0 = Instant::now();
             sdf.render_full_scaled_clear_into(
                 &mut enc,
                 &queue,
@@ -173,6 +192,7 @@ fn main() {
                 &[],
                 None,
             );
+            cpu_us.push(c0.elapsed().as_secs_f64() * 1e6);
             let t0 = Instant::now();
             queue.submit(Some(enc.finish()));
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
@@ -192,12 +212,13 @@ fn main() {
             (median(&mut gpu_ms), min)
         };
         println!(
-            "| {name} | {} x {} @ {} | {} | {gmed:.2} | {gmin:.2} | {:.2} |",
+            "| {name} | {} x {} @ {} | {} | {gmed:.2} | {gmin:.2} | {:.2} | {:.0} |",
             dump.width,
             dump.height,
             dump.scale,
             dump.frame.draws.len(),
             median(&mut wall_ms),
+            median(&mut cpu_us),
         );
         if let Some(dir) = &png_dir {
             std::fs::create_dir_all(dir).unwrap();
