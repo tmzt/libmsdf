@@ -1014,3 +1014,16 @@ step 5 (section 6). Small departures needed to make the step work:
 7. `frame_time` takes `--tile T` and prints the CPU time of the render
    call. The pixel checks ran on Metal only: the Mac has no Vulkan
    adapter, and the S23 (Vulkan) is the owner's to run.
+
+## 2026-12-13 00:10 EST — frame cost, step 5: correction to the Vulkan note
+
+Plan: docs/design/20261212_01_FRAME_COST_PLAN.md (In implementation),
+step 5. Corrects item 7 of the step 5 addendum above, which said the Mac
+has no Vulkan adapter. It has one through MoltenVK (Homebrew's
+libMoltenVK, loaded as libvulkan, with `--features
+wgpu/vulkan-portability` and `WGPU_BACKEND=vulkan`). On it, Felt's five
+dumped screens render with zero differing pixels at T=16, T=32 and
+untiled against libmsdf 0aeb037 (step 4, no tile code) on the same
+backend. The app baselines were checked on Metal only, and MoltenVK runs
+on Metal underneath, so the S23 remains the check on a native Vulkan
+driver.
