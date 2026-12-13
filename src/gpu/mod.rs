@@ -143,6 +143,20 @@ pub struct GpuSdfRenderer {
     max_cmds: u32,
     /// Lo-fi hook state: [distortion_amount_px, noise_scale].
     lofi: [f32; 2],
+    /// GPU timestamps around the render pass, once
+    /// [`GpuSdfRenderer::enable_gpu_timing`] has turned them on.
+    timing: Option<GpuTiming>,
+}
+
+/// The query set and buffers behind [`GpuSdfRenderer::read_gpu_time_ms`]: two
+/// timestamps (the pass's start and end), resolved and copied to a buffer the
+/// CPU can map (frame cost plan, step 1).
+struct GpuTiming {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    /// Nanoseconds per timestamp tick (`Queue::get_timestamp_period`).
+    period_ns: f64,
 }
 
 impl GpuSdfRenderer {
@@ -494,7 +508,77 @@ impl GpuSdfRenderer {
             bind_group,
             max_cmds: MAX_DRAW_CMDS,
             lofi: [0.0, 0.0],
+            timing: None,
         }
+    }
+
+    /// Turn on GPU timestamps around every render pass this renderer
+    /// records, for [`GpuSdfRenderer::read_gpu_time_ms`]. Returns whether
+    /// they are on: the device must have been created with
+    /// [`wgpu::Features::TIMESTAMP_QUERY`], and without it this does nothing.
+    pub fn enable_gpu_timing(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return false;
+        }
+        let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("sdf_render_timestamps"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2,
+        });
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf_render_timestamps_resolve"),
+            size: 16,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf_render_timestamps_readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.timing = Some(GpuTiming {
+            queries,
+            resolve,
+            readback,
+            period_ns: queue.get_timestamp_period() as f64,
+        });
+        true
+    }
+
+    /// The GPU time of the last render pass this renderer recorded, in
+    /// milliseconds, once its command buffer has been submitted. Blocks until
+    /// the GPU has finished it. `None` when timing is off
+    /// ([`GpuSdfRenderer::enable_gpu_timing`]) or the read fails.
+    ///
+    /// The timestamps are resolved here, in a submission of their own after
+    /// the pass's has finished, rather than in the pass's command buffer: on
+    /// Apple's Metal a resolve recorded after the pass in the same command
+    /// buffer still reads the previous pass's end sample.
+    pub fn read_gpu_time_ms(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<f64> {
+        let timing = self.timing.as_ref()?;
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("sdf_render_timestamps_resolve"),
+        });
+        encoder.resolve_query_set(&timing.queries, 0..2, &timing.resolve, 0);
+        encoder.copy_buffer_to_buffer(&timing.resolve, 0, &timing.readback, 0, 16);
+        queue.submit(std::iter::once(encoder.finish()));
+        let slice = timing.readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        rx.recv().ok()?.ok()?;
+        let ticks = {
+            let data = slice.get_mapped_range().ok()?;
+            let begin = u64::from_le_bytes(data[0..8].try_into().ok()?);
+            let end = u64::from_le_bytes(data[8..16].try_into().ok()?);
+            end.saturating_sub(begin)
+        };
+        timing.readback.unmap();
+        Some(ticks as f64 * timing.period_ns / 1.0e6)
     }
 
     /// Set the lo-fi pencil-sketch hook parameters: `amount` in pixels
@@ -1102,6 +1186,14 @@ impl GpuSdfRenderer {
         }
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
+        let timestamp_writes = self
+            .timing
+            .as_ref()
+            .map(|t| wgpu::RenderPassTimestampWrites {
+                query_set: &t.queries,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sdf_render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1114,7 +1206,7 @@ impl GpuSdfRenderer {
                 depth_slice: None,
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });

@@ -1,7 +1,7 @@
 ---
 title: Frame cost - shading only what each command covers, culling, and caching
 date: 2026-12-12
-status: Draft
+status: In implementation
 covers: >
   The cost of a frame in libmsdf's GPU renderer, which today shades every
   pixel of the target once per draw command. Covers a measurement step
@@ -436,3 +436,13 @@ in Felt's repository and recorded in its CHANGES.md, and no step of this
 plan depends on them. Step 1 measures Felt as it is when step 1 runs, so
 section 2's figures, which were taken before these changes, stay as the
 census they were.
+
+## Amendment — 2026-12-12 22:31 EST: implementation started; this document is immutable
+
+Implementation has started, on the owner's approval of this plan and its
+answers above ("test with tiles first": screen tiles before any card atlas
+or caching). This commit is step 1's. The status is now
+`In implementation`, and this document is immutable (Rule 1.5): it changes
+only on the owner's explicit instruction, and departures are recorded in
+CHANGES.md (Rule 1.7). Section 11 stays a living section: each run is
+appended as an amendment.
