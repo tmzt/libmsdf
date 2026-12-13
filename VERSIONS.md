@@ -347,3 +347,35 @@ The commit is the one tagged `v0.7.0`. No dependency changed version.
   glyphs; every earlier glyph id unchanged) and of the two merged atlases
   (302 of 320 cells in the Regular layer). The other seven bundled atlases
   are byte-identical.
+
+## 0.8.0 — 2026-12-13 (tag `v0.8.0`)
+
+The frame cost plan's steps 1 to 5 (`docs/design/20261212_01_FRAME_COST_PLAN.md`):
+each command is bounded, culled and binned into screen tiles, so a pixel
+visits only the commands that can reach it. No pixel is meant to move:
+131 golden renders of libmsdf and its dependents match with zero
+differing pixels at tile sizes 16 and 32 and untiled. A breaking release by
+the owner's answer to the plan's question 2: the cost of a frame and the
+renderer's performance characteristics change, so each app opts in by
+moving its dependency to 0.8 once tested with it, rather than taking a
+compatible update. `libmsdf` and `libmsdf-font` stay in lockstep: both are
+0.8.0, covered by this entry and this tag. No dependency changed version.
+
+- **Breaking:** `SdfFrame` gains the public field `culled: u32` (the
+  commands dropped at lowering), so code that builds an `SdfFrame` with a
+  struct literal no longer compiles.
+- **Breaking (performance):** `GpuSdfRenderer` draws through screen tiles
+  of 32 px by default. Measured on the plan's Felt screens: the board at
+  hex 11 from 53.3 ms to 2.1 ms of GPU time on an M4, and from about
+  900 ms to about 41 ms on a Galaxy S23. Drawn untiled, a frame is about
+  20% slower than with step 3's bounds alone.
+- **Breaking (behaviour):** each command's clip now holds its conservative
+  bounds, and the renderer reserves a 4 MiB larger parameter buffer.
+- Added: `GpuSdfRenderer::set_tile_px(u32)` (0 draws untiled) and
+  `tile_px()`.
+- Added: `GpuSdfRenderer::enable_gpu_timing` and `read_gpu_time_ms`, GPU
+  timestamps around the render pass where the adapter supports
+  `TIMESTAMP_QUERY`.
+- Added: `drawlist::FrameDump` and `FrameDumpError`, a frame with its
+  target size, glyph table and atlas, written and read as bytes
+  (`to_bytes`, `from_bytes`), for timing and golden checks.
