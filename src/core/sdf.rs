@@ -712,6 +712,158 @@ pub fn sdf_eval_animated(
     (d, color)
 }
 
+// ── Conservative bounds (frame cost plan, section 4) ──
+
+/// Every pixel a command can change lies inside its conservative bound, in
+/// the same screen space its clip is tested in (before the rotation undo).
+/// [`conservative_bounds`] returns `[min.x, min.y, max.x, max.y]`.
+///
+/// The margins, beyond the shape itself:
+/// - the antialiasing ramp and blur: a fill is zero once its distance
+///   reaches `0.5 + blur` (`smoothstep(-0.5 - blur, 0.5 + blur, d)`), so
+///   every kind grows by `1 + 3 * blur`;
+/// - a raised box, slab, per-corner slab or circle has **no bound**: the
+///   shader blends its drop shadow at every pixel in its clip, at zero
+///   alpha far from the shape, and `blend_over` with a zero-alpha source
+///   still recomputes `rgb * a / a`, which moves a pixel by one ulp and
+///   can flip it across a rounding step (1/255 on a few pixels of
+///   libmsdf's golden scenes). Skipping those blends would move pixels, so
+///   these commands keep their clip. A raised cubic stroke or path fill
+///   blends its shadow only inside its own reject below, which carries the
+///   shadow's 8;
+/// - an outline reaches half its thickness outside its box, a line half
+///   its thickness around its two points;
+/// - a cubic stroke and a path fill are evaluated only inside the shader's
+///   own bound reject (control hull plus its margin), so that reject is the
+///   bound;
+/// - an MSDF text run samples only inside its glyphs' cells, which span
+///   `pos.y .. pos.y + size.y` vertically; horizontally the cells' extent
+///   is known only where the run was pushed (`DrawList::push_shaped_text`
+///   measures it and passes it here as `text_x`, absolute and unrotated),
+///   and without it the run has no horizontal bound;
+/// - then everything grows by 1 plus 1e-4 of its largest coordinate, for
+///   the difference between this arithmetic and the shader's.
+///
+/// Under a rotation (`xform.x` nonzero, the transform in the param bank)
+/// the bound is the box of the unrotated bound's four corners mapped by the
+/// forward transform. `None` means the command has no bound (bitmap text,
+/// a type this does not know, a degenerate value): it keeps its clip.
+pub(crate) fn conservative_bounds(
+    cmd: &SdfDrawCmd,
+    param_bank: &[[f32; 4]],
+    text_x: Option<[f32; 2]>,
+) -> Option<[f32; 4]> {
+    const UNB: f32 = CLIP_UNBOUNDED_EXTENT;
+    let ty = cmd.params[0] as u32;
+    let blur = cmd.xform[2].max(0.0);
+    let raised = cmd.xform[1] >= 0.5;
+    let idx = cmd.params[3].to_bits() as usize;
+    let (x0, x1) = (
+        cmd.pos[0].min(cmd.pos[0] + cmd.size[0]),
+        cmd.pos[0].max(cmd.pos[0] + cmd.size[0]),
+    );
+    let (y0, y1) = (
+        cmd.pos[1].min(cmd.pos[1] + cmd.size[1]),
+        cmd.pos[1].max(cmd.pos[1] + cmd.size[1]),
+    );
+    let shadow = if raised { 8.0 } else { 0.0 };
+    if raised && matches!(ty, 0 | 1 | 2 | 11) {
+        return None;
+    }
+    let (mut b, grow) = match ty {
+        // Box, slab, per-corner slab, texture: the box.
+        0 | 1 | 11 | 5 => ([x0, y0, x1, y1], 0.0),
+        // Circle: its radius about the box's centre.
+        2 => {
+            let (cx, cy) = (
+                cmd.pos[0] + cmd.size[0] * 0.5,
+                cmd.pos[1] + cmd.size[1] * 0.5,
+            );
+            let r = cmd.params[1].abs();
+            ([cx - r, cy - r, cx + r, cy + r], 0.0)
+        }
+        // Line: its two points, half its thickness around them.
+        3 => {
+            let a = cmd.pos;
+            let e = param_bank.get(idx).map(|r| [r[0], r[1]]).unwrap_or(a);
+            (
+                [
+                    a[0].min(e[0]),
+                    a[1].min(e[1]),
+                    a[0].max(e[0]),
+                    a[1].max(e[1]),
+                ],
+                cmd.params[1].abs() * 0.5,
+            )
+        }
+        // Outline: half its thickness (params.z) outside its box.
+        9 => ([x0, y0, x1, y1], cmd.params[2].abs() * 0.5),
+        // Cubic stroke: the shader's own control-hull reject.
+        10 => {
+            let (p0, p3) = (cmd.pos, cmd.size);
+            let (c1, c2) = match param_bank.get(idx) {
+                Some(c) => ([c[0], c[1]], [c[2], c[3]]),
+                None => (p0, p3),
+            };
+            let t = cmd.params[1].max(1.0);
+            (
+                [
+                    p0[0].min(p3[0]).min(c1[0]).min(c2[0]),
+                    p0[1].min(p3[1]).min(c1[1]).min(c2[1]),
+                    p0[0].max(p3[0]).max(c1[0]).max(c2[0]),
+                    p0[1].max(p3[1]).max(c1[1]).max(c2[1]),
+                ],
+                t + shadow,
+            )
+        }
+        // Path fill: the shader's own reject, its hull grown by the band.
+        12 => ([x0, y0, x1, y1], 1.0 + blur + shadow),
+        // MSDF text: the cells' rows, and their columns where known.
+        8 => {
+            let (tx0, tx1) = match text_x {
+                Some([a, b]) => (a - 4.0, b + 4.0),
+                None => (-UNB, UNB),
+            };
+            (
+                [tx0, cmd.pos[1] - 4.0, tx1, cmd.pos[1] + cmd.size[1] + 4.0],
+                0.0,
+            )
+        }
+        _ => return None,
+    };
+    let g = grow + 1.0 + 3.0 * blur;
+    b = [b[0] - g, b[1] - g, b[2] + g, b[3] + g];
+
+    let xform = cmd.xform[0] as u32;
+    if xform != 0 {
+        let base = ((xform - 1) * 2) as usize;
+        if let (Some(m), Some(t)) = (param_bank.get(base), param_bank.get(base + 1)) {
+            if b[0] <= -UNB || b[2] >= UNB {
+                // A run with no horizontal bound has none once rotated.
+                return None;
+            }
+            let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for (x, y) in [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])] {
+                let (sx, sy) = (m[0] * x + m[1] * y + t[0], m[2] * x + m[3] * y + t[1]);
+                r = [r[0].min(sx), r[1].min(sy), r[2].max(sx), r[3].max(sy)];
+            }
+            b = r;
+        }
+    }
+    let largest = b
+        .iter()
+        .filter(|v| v.abs() < UNB)
+        .fold(0.0f32, |m, v| m.max(v.abs()));
+    let slop = 1.0 + 1e-4 * largest;
+    let out = [
+        if b[0] <= -UNB { -UNB } else { b[0] - slop },
+        b[1] - slop,
+        if b[2] >= UNB { UNB } else { b[2] + slop },
+        b[3] + slop,
+    ];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
 /// Smoothstep interpolation (matches WGSL smoothstep).
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -1154,5 +1306,277 @@ mod tests {
         assert_eq!(sdf_eval_with_params(&cmd, 5.0, 5.0, &bank).0, 1e6);
         // No bank: nothing to draw.
         assert_eq!(sdf_eval(&cmd, 50.0, 50.0).0, 1e6);
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    use crate::drawlist::{
+        DrawEffects, DrawList, Elevation, PathBuilder, SdfInstance, SdfKind, SdfRotate,
+    };
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 40) as f32) / ((1u64 << 24) as f32)
+        }
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.next()
+        }
+    }
+
+    fn one(list: &DrawList) -> (SdfDrawCmd, Vec<[f32; 4]>) {
+        let frame = list.lower();
+        assert_eq!(frame.draws.len(), 1);
+        (frame.draws[0], frame.param_bank)
+    }
+
+    fn inside(b: [f32; 4], x: f32, y: f32) -> bool {
+        x >= b[0] && x < b[2] && y >= b[1] && y < b[3]
+    }
+
+    fn bound(cmd: &SdfDrawCmd, params: &[[f32; 4]]) -> [f32; 4] {
+        conservative_bounds(cmd, params, None).expect("a bound")
+    }
+
+    #[test]
+    fn a_box_is_bounded_by_itself_and_the_ramp() {
+        let mut l = DrawList::new();
+        l.push(SdfInstance {
+            kind: SdfKind::Box,
+            position: [10.0, 20.0],
+            size: [30.0, 40.0],
+            color: [1.0; 4],
+            anim: 0,
+        });
+        let (c, p) = one(&l);
+        let b = bound(&c, &p);
+        assert!(b[0] <= 9.0 && b[1] <= 19.0 && b[2] >= 41.0 && b[3] >= 61.0);
+        assert!(b[0] > 7.0 && b[2] < 43.0, "{b:?} is tight");
+    }
+
+    /// A raised box blends its (zero-alpha) shadow at every pixel of its
+    /// clip, which can move a pixel by an ulp: it keeps its clip.
+    #[test]
+    fn a_raised_box_has_no_bound() {
+        let mut l = DrawList::new();
+        l.push_fill(
+            SdfInstance {
+                kind: SdfKind::RoundedBox { radius: 4.0 },
+                position: [100.0, 100.0],
+                size: [50.0, 50.0],
+                color: [1.0; 4],
+                anim: 0,
+            },
+            Elevation::Raised,
+        );
+        let (c, p) = one(&l);
+        assert_eq!(conservative_bounds(&c, &p, None), None);
+        assert_eq!(c.clip, SdfDrawCmd::NO_CLIP);
+    }
+
+    #[test]
+    fn an_outline_reaches_half_its_thickness_outside() {
+        let mut l = DrawList::new();
+        l.push(SdfInstance {
+            kind: SdfKind::Outline {
+                radius: 2.0,
+                thickness: 10.0,
+            },
+            position: [0.0, 0.0],
+            size: [20.0, 20.0],
+            color: [1.0; 4],
+            anim: 0,
+        });
+        let (c, p) = one(&l);
+        let b = bound(&c, &p);
+        assert!(b[0] <= -5.5 && b[2] >= 25.5, "{b:?}");
+    }
+
+    #[test]
+    fn a_line_and_a_cubic_follow_their_points() {
+        let mut l = DrawList::new();
+        l.push_line([10.0, 10.0], [200.0, 50.0], 6.0, [1.0; 4]);
+        let (c, p) = one(&l);
+        let b = bound(&c, &p);
+        assert!(
+            b[0] <= 7.0 && b[2] >= 203.0 && b[3] >= 53.0 && b[3] < 60.0,
+            "{b:?}"
+        );
+        let mut l = DrawList::new();
+        l.push_bezier(
+            [0.0, 0.0],
+            [50.0, -80.0],
+            [100.0, 80.0],
+            [150.0, 0.0],
+            2.0,
+            [1.0; 4],
+        );
+        let (c, p) = one(&l);
+        let b = bound(&c, &p);
+        assert!(b[1] <= -82.0 && b[3] >= 82.0 && b[2] >= 152.0, "{b:?}");
+    }
+
+    #[test]
+    fn a_quarter_turn_swaps_the_box() {
+        let mut l = DrawList::new();
+        l.push_rotate(SdfRotate::Quarter(1), [0.0, 0.0]);
+        l.push(SdfInstance {
+            kind: SdfKind::Box,
+            position: [10.0, 0.0],
+            size: [100.0, 10.0],
+            color: [1.0; 4],
+            anim: 0,
+        });
+        l.push_rotate_end();
+        let (c, p) = one(&l);
+        let b = bound(&c, &p);
+        // A tall thin box once turned.
+        assert!(b[3] - b[1] > 100.0 && b[2] - b[0] < 20.0, "{b:?}");
+    }
+
+    #[test]
+    fn text_without_its_cells_has_no_horizontal_bound() {
+        let c = SdfDrawCmd {
+            pos: [10.0, 20.0],
+            size: [100.0, 30.0],
+            color: [1.0; 4],
+            params: [DRAW_TYPE_MSDF_TEXT, 6.0, 0.15, 0.0],
+            xform: [0.0; 4],
+            clip: SdfDrawCmd::NO_CLIP,
+        };
+        let b = conservative_bounds(&c, &[], None).unwrap();
+        assert!(b[0] <= -1e29 && b[2] >= 1e29);
+        assert!(b[1] <= 16.0 && b[3] >= 54.0 && b[3] < 60.0);
+        let b = conservative_bounds(&c, &[], Some([5.0, 130.0])).unwrap();
+        assert!(b[0] <= 1.0 && b[2] >= 134.0 && b[2] < 140.0);
+    }
+
+    /// For random instances of every shape kind, under random blur,
+    /// elevation and rotation, every point the CPU mirror covers (fill, and
+    /// the drop shadow of a raised box, slab or circle) lies inside the bound.
+    #[test]
+    fn every_covered_point_lies_inside_the_bound() {
+        let mut g = Lcg(0x5eed);
+        for case in 0..160 {
+            let mut l = DrawList::new();
+            let blur = if g.next() < 0.3 {
+                g.range(0.0, 4.0)
+            } else {
+                0.0
+            };
+            if blur > 0.0 {
+                l.begin_effects(DrawEffects {
+                    blur_radius: blur,
+                    alpha_ombre: 0.0,
+                });
+            }
+            let rotated = g.next() < 0.3;
+            if rotated {
+                let r = if g.next() < 0.5 {
+                    SdfRotate::Quarter(1 + (g.next() * 3.0) as i32)
+                } else {
+                    SdfRotate::Radians(g.range(-3.0, 3.0))
+                };
+                l.push_rotate(r, [g.range(50.0, 150.0), g.range(50.0, 150.0)]);
+            }
+            let raised = if g.next() < 0.4 {
+                Elevation::Raised
+            } else {
+                Elevation::Flat
+            };
+            let (x, y) = (g.range(40.0, 120.0), g.range(40.0, 120.0));
+            let (w, h) = (g.range(1.0, 80.0), g.range(1.0, 80.0));
+            let color = [1.0; 4];
+            let kind = case % 8;
+            let inst = |k| SdfInstance {
+                kind: k,
+                position: [x, y],
+                size: [w, h],
+                color,
+                anim: 0,
+            };
+            match kind {
+                0 => l.push_fill(inst(SdfKind::Box), raised),
+                1 => l.push_fill(
+                    inst(SdfKind::RoundedBox {
+                        radius: g.range(0.0, 30.0),
+                    }),
+                    raised,
+                ),
+                2 => l.push_fill(
+                    inst(SdfKind::RoundedBoxPerCorner {
+                        radii: [g.range(0.0, 20.0), 0.0, g.range(0.0, 20.0), 5.0],
+                    }),
+                    raised,
+                ),
+                3 => l.push_fill(inst(SdfKind::Circle), raised),
+                4 => l.push(inst(SdfKind::Outline {
+                    radius: g.range(0.0, 10.0),
+                    thickness: g.range(0.5, 10.0),
+                })),
+                5 => l.push_line(
+                    [x, y],
+                    [x + g.range(-60.0, 60.0), y + g.range(-60.0, 60.0)],
+                    g.range(0.5, 10.0),
+                    color,
+                ),
+                6 => {
+                    let t = g.range(0.5, 8.0);
+                    let pts = [
+                        [x + g.range(-60.0, 60.0), y + g.range(-60.0, 60.0)],
+                        [x + g.range(-60.0, 60.0), y + g.range(-60.0, 60.0)],
+                        [x + g.range(-60.0, 60.0), y + g.range(-60.0, 60.0)],
+                    ];
+                    if raised == Elevation::Raised {
+                        l.push_bezier_shadowed([x, y], pts[0], pts[1], pts[2], t, color);
+                    } else {
+                        l.push_bezier([x, y], pts[0], pts[1], pts[2], t, color);
+                    }
+                }
+                _ => {
+                    let mut b = PathBuilder::new();
+                    b.move_to([x, y]);
+                    b.line_to([x + w, y + g.range(-20.0, 20.0)]);
+                    b.quad_to([x + w + 20.0, y + h], [x + g.range(0.0, w), y + h]);
+                    b.close();
+                    l.push_path_fill(&b.build().unwrap(), color, raised)
+                        .unwrap();
+                }
+            }
+            if rotated {
+                l.push_rotate_end();
+            }
+            if blur > 0.0 {
+                l.end_effects();
+            }
+            let (cmd, params) = one(&l);
+            let ty = cmd.params[0] as u32;
+            let Some(b) = conservative_bounds(&cmd, &params, None) else {
+                assert!(matches!(ty, 0 | 1 | 2 | 11) && cmd.xform[1] >= 0.5);
+                continue;
+            };
+            let mut py = -120.0f32;
+            while py < 320.0 {
+                let mut px = -120.0f32;
+                while px < 320.0 {
+                    let (d, _) = sdf_eval_with_params(&cmd, px, py, &params);
+                    if d < 0.5 + blur {
+                        assert!(
+                            inside(b, px, py),
+                            "case {case} (type {ty}): ({px}, {py}) is covered (d {d}) \
+                             outside {b:?}"
+                        );
+                    }
+                    px += 0.75;
+                }
+                py += 0.75;
+            }
+        }
     }
 }

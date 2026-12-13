@@ -27,7 +27,7 @@ pub use render::Render;
 use crate::core::sdf::{
     ClipRect, DRAW_TYPE_BEZIER, DRAW_TYPE_BOX, DRAW_TYPE_CIRCLE, DRAW_TYPE_LINE,
     DRAW_TYPE_MSDF_TEXT, DRAW_TYPE_OUTLINE, DRAW_TYPE_PATH_FILL, DRAW_TYPE_SLAB, DRAW_TYPE_SLAB_PC,
-    PARAM_BANK_CAPACITY, SdfDrawCmd, XFORM_RAISED,
+    PARAM_BANK_CAPACITY, SdfDrawCmd, XFORM_RAISED, conservative_bounds,
 };
 use crate::font::atlas::FontAtlas;
 use crate::font::shaper::ShapedRun;
@@ -538,6 +538,31 @@ pub struct DrawList {
     /// length of one push, and the default otherwise. Not a scope - nothing
     /// a caller opens or closes.
     pending_atlas: AtlasId,
+    /// Parallel to `instances` like the other side channels: for an
+    /// `MsdfText` run pushed by [`DrawList::push_shaped_text`], where its
+    /// glyph cells reach horizontally, relative to the instance's position
+    /// (frame cost plan, section 4). [`DrawList::lower`] folds it into the
+    /// run's clip; `None` for everything else, and a run without it has no
+    /// horizontal bound.
+    instance_text: Vec<Option<TextCells>>,
+    /// What [`DrawList::push`] records in `instance_text`: set by
+    /// `push_shaped_text` for its one push.
+    pending_text: Option<TextCells>,
+}
+
+/// Where a text run's glyph cells reach horizontally, measured when it was
+/// pushed, as the shader lays them out (`sdf_render.wgsl` case 8u).
+/// `x0..x1` is relative to the instance's `position[0]`, so it stays right
+/// when the instance is moved (translations move positions, rotations
+/// are applied at lowering). `char_count` and `line_h` (the instance's
+/// `size[1]`) are checked at lowering, so an entry that no longer matches
+/// its instance is not used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TextCells {
+    char_count: u32,
+    line_h: f32,
+    x0: f32,
+    x1: f32,
 }
 
 impl DrawList {
@@ -559,6 +584,8 @@ impl DrawList {
         self.instance_clips.clear();
         self.instance_atlas.clear();
         self.pending_atlas = AtlasId::default();
+        self.instance_text.clear();
+        self.pending_text = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -594,6 +621,7 @@ impl DrawList {
             .push(self.active_effects.last().copied().unwrap_or_default());
         self.instance_clips.push(self.active_clip());
         self.instance_atlas.push(self.pending_atlas);
+        self.instance_text.push(self.pending_text.take());
         self.instances.push(instance);
     }
 
@@ -782,6 +810,7 @@ impl DrawList {
             .extend_from_slice(&other.instance_effects);
         self.instance_clips.extend_from_slice(&other.instance_clips);
         self.instance_atlas.extend_from_slice(&other.instance_atlas);
+        self.instance_text.extend_from_slice(&other.instance_text);
     }
 
     /// **Splice a separately recorded list onto the end of this one as if its
@@ -959,6 +988,7 @@ impl DrawList {
         self.instance_elevation
             .extend_from_slice(&other.instance_elevation);
         self.instance_atlas.extend_from_slice(&other.instance_atlas);
+        self.instance_text.extend_from_slice(&other.instance_text);
     }
 
     /// The third thing a translated instance's geometry lives in: the rotation
@@ -1338,6 +1368,12 @@ impl DrawList {
         let scale = font_size / run.units_per_em as f32;
         let mut total_advance = 0.0f32;
         let mut count = 0u32;
+        // The run's cells, as the shader will lay them out (frame cost plan,
+        // section 4): the line box and every glyph's table entry, here and
+        // in the shader alike.
+        let box_h = font_size * cell_em_of(atlas);
+        let mut cells = Some((f32::MAX, f32::MIN));
+        let mut cursor = 0.0f32;
 
         for g in &run.glyphs {
             let advance_px = g.x_advance as f32 * scale;
@@ -1369,6 +1405,21 @@ impl DrawList {
             // Fixed-point 1/16 px, biased by 2048 (±128 px), like upstream.
             let delta_fixed = ((delta_px * 16.0) as i32 + 2048).clamp(0, 0xFFFF) as u32;
             self.chars.push((table_idx << 16) | delta_fixed);
+            cells = match (cells, cell.map(|i| &atlas.glyphs[i])) {
+                (Some((lo, hi)), Some(e)) if e.atlas_h > 0 && box_h > 0.0 => {
+                    let gh = e.atlas_h as f32;
+                    let cell_scale = gh / box_h;
+                    let advance = e.advance_x * (e.px_per_em / cell_scale)
+                        + (delta_fixed as f32 - 2048.0) / 16.0;
+                    let start = cursor - e.x_margin / cell_scale;
+                    let end = cursor + (e.atlas_w as f32 - e.x_margin) / cell_scale;
+                    cursor += advance;
+                    Some((lo.min(start), hi.max(end)))
+                }
+                // A cell the table may not hold, or one with no height
+                // (which the shader maps across the whole band): no bound.
+                _ => None,
+            };
             total_advance += advance_px;
             count += 1;
         }
@@ -1378,10 +1429,19 @@ impl DrawList {
         // line box that is the line box at `pos`; a taller or shifted cell
         // overhangs it, `above_em` above `pos` (per-atlas cell box plan,
         // section 4.4), and the baseline lands where the line box puts it.
-        let box_h = font_size * cell_em_of(atlas);
         let box_top = pos[1] - cell_above_em_of(atlas) * font_size;
         let left_margin = X_MARGIN_FRAC * box_h;
         let box_w = total_advance + 2.0 * left_margin;
+        // The pen starts at `pos.x`, which is the instance's position plus
+        // the margin (`line_x` in the shader).
+        self.pending_text = cells
+            .filter(|(lo, hi)| count > 0 && lo.is_finite() && hi.is_finite())
+            .map(|(lo, hi)| TextCells {
+                char_count: count,
+                line_h: box_h,
+                x0: lo + left_margin,
+                x1: hi + left_margin,
+            });
 
         self.push(SdfInstance {
             kind: SdfKind::MsdfText {
@@ -1780,6 +1840,12 @@ impl DrawList {
             "instances and instance_clips are always pushed together in DrawList::push"
         );
 
+        // A run's measured cells are used only while the side channel still
+        // lines up with the instances (a caller can push into `instances`
+        // directly).
+        let text_cells = (self.instance_text.len() == self.instances.len())
+            .then_some(self.instance_text.as_slice());
+
         for (index, ((((inst, &transform), &elevation), &effects), &clip)) in self
             .instances
             .iter()
@@ -1909,14 +1975,33 @@ impl DrawList {
                 effects.blur_radius.max(0.0),
                 effects.alpha_ombre.clamp(0.0, 1.0),
             ];
-            draws.push(SdfDrawCmd {
+            let mut cmd = SdfDrawCmd {
                 pos,
                 size,
                 color: inst.color,
                 params,
                 xform,
                 clip: clip.to_wire(),
-            });
+            };
+            // Section 4 of the frame cost plan: the command's conservative
+            // bound, intersected with its clip, so the shader's clip test
+            // rejects every pixel the command cannot change.
+            let text_x = match (inst.kind, text_cells.and_then(|t| t[index])) {
+                (SdfKind::MsdfText { char_count, .. }, Some(t))
+                    if t.char_count == char_count && t.line_h == inst.size[1] =>
+                {
+                    Some([inst.position[0] + t.x0, inst.position[0] + t.x1])
+                }
+                _ => None,
+            };
+            if let Some(b) = conservative_bounds(&cmd, &param_bank, text_x) {
+                let bound = ClipRect {
+                    min: [b[0], b[1]],
+                    max: [b[2], b[3]],
+                };
+                cmd.clip = clip.intersect(bound).to_wire();
+            }
+            draws.push(cmd);
         }
 
         if paths_dropped > 0 {
@@ -2152,6 +2237,22 @@ mod tests {
         assert_eq!(frame.param_bank.len(), 3);
     }
 
+    /// The clip a lowered command carries: its scope's clip intersected with
+    /// its conservative bound (frame cost plan, section 4).
+    fn folded(scope: [f32; 4], cmd: &SdfDrawCmd, params: &[[f32; 4]]) -> [f32; 4] {
+        let b = conservative_bounds(cmd, params, None).expect("a bound");
+        let scope = ClipRect {
+            min: [scope[0], scope[1]],
+            max: [scope[2], scope[3]],
+        };
+        scope
+            .intersect(ClipRect {
+                min: [b[0], b[1]],
+                max: [b[2], b[3]],
+            })
+            .to_wire()
+    }
+
     fn box_at(position: [f32; 2]) -> SdfInstance {
         SdfInstance {
             kind: SdfKind::Box,
@@ -2175,9 +2276,21 @@ mod tests {
         assert_eq!(frame.draws[0].params[0], DRAW_TYPE_BOX);
         assert_eq!(
             frame.draws[0].clip,
-            [10.0, 20.0, 110.0, 70.0],
-            "the shape carries the region as [min.x, min.y, max.x, max.y]",
+            folded(
+                [10.0, 20.0, 110.0, 70.0],
+                &frame.draws[0],
+                &frame.param_bank
+            ),
+            "the shape carries the region as [min.x, min.y, max.x, max.y], \
+             narrowed to its own bound",
         );
+        let c = frame.draws[0].clip;
+        assert_eq!(
+            [c[0], c[1]],
+            [10.0, 20.0],
+            "the region's corner, inside the bound"
+        );
+        assert!(c[2] < 20.0 && c[3] < 30.0, "the bound's far corner: {c:?}");
     }
 
     /// An instance drawn under no clip must be bounded by nothing — and
@@ -2188,7 +2301,11 @@ mod tests {
         let mut list = DrawList::new();
         list.push(box_at([12.0, 22.0]));
         let frame = list.lower();
-        assert_eq!(frame.draws[0].clip, SdfDrawCmd::NO_CLIP);
+        assert_eq!(
+            frame.draws[0].clip,
+            folded(SdfDrawCmd::NO_CLIP, &frame.draws[0], &frame.param_bank),
+            "unclipped, the command carries its own bound alone",
+        );
         assert!(ClipRect::UNBOUNDED.contains([0.0, 0.0]));
         assert!(ClipRect::UNBOUNDED.contains([-9.9e5, 9.9e5]));
         assert_eq!(list.instance_clip(0), None, "and it reads back as no clip");
@@ -2236,8 +2353,12 @@ mod tests {
 
         let frame = list.lower();
         assert_eq!(frame.draws.len(), 4, "still no control commands");
-        assert_eq!(frame.draws[1].clip, [50.0, 50.0, 100.0, 100.0]);
-        assert_eq!(frame.draws[2].clip, [0.0, 0.0, 100.0, 100.0]);
+        for (i, scope) in [(1, inner), (2, outer)] {
+            assert_eq!(
+                frame.draws[i].clip,
+                folded(scope.to_wire(), &frame.draws[i], &frame.param_bank)
+            );
+        }
     }
 
     /// Two clips that miss each other leave a real, empty region — the answer
@@ -2258,6 +2379,101 @@ mod tests {
             "and it is not inverted"
         );
         assert!(!clip.contains([51.0, 51.0]));
+    }
+
+    /// The cells `sdf_render.wgsl` case 8u samples for a lowered run, laid
+    /// out from the frame's own command, chars and the atlas's table exactly
+    /// as the shader does: `(start, end)` of each cell in screen x.
+    fn shader_cells(d: &SdfDrawCmd, chars: &[u32], atlas: &FontAtlas) -> Vec<(f32, f32)> {
+        let packed = d.params[3].to_bits();
+        let (start, count) = ((packed >> 16) as usize, (packed & 0xFFFF) as usize);
+        let line_h = d.size[1];
+        let line_x = d.pos[0] + d.params[2] * line_h;
+        let mut cursor = 0.0f32;
+        let mut out = Vec::new();
+        for &entry in &chars[start..start + count] {
+            let e = &atlas.glyphs[(entry >> 16) as usize];
+            let delta = ((entry & 0xFFFF) as f32 - 2048.0) / 16.0;
+            let scale = e.atlas_h as f32 / line_h;
+            let gx = line_x + cursor;
+            out.push((
+                gx - e.x_margin / scale,
+                gx + (e.atlas_w as f32 - e.x_margin) / scale,
+            ));
+            cursor += e.advance_x * (e.px_per_em / scale) + delta;
+        }
+        out
+    }
+
+    /// Frame cost plan, section 4: a shaped run's clip holds every cell the
+    /// shader can sample, including cells that overhang the run's box on
+    /// either side, and still does once the run is moved or appended.
+    #[cfg(feature = "shaper")]
+    #[test]
+    fn a_shaped_run_is_clipped_to_its_cells() {
+        let shaper =
+            crate::font::TextShaper::new(crate::TEST_FACE.to_vec()).expect("fixture parses");
+        let mut atlas = FontAtlas::empty(256, 64, 3);
+        // 'W' overhangs far left (a large margin in a wide cell), 'i' far
+        // right (a wide cell with almost no margin).
+        for (ch, w, margin) in [('W', 60u16, 40.0f32), ('i', 64, 1.0), ('H', 48, 7.2)] {
+            let gid = shaper.glyph_id_for_char(ch).unwrap();
+            atlas.insert_entry(crate::font::GlyphEntry {
+                glyph_id: gid,
+                atlas_x: 1,
+                atlas_y: 1,
+                atlas_w: w,
+                atlas_h: 48,
+                layer: 0,
+                advance_x: 0.3,
+                baseline_row: 36.0,
+                px_per_em: 36.9,
+                x_margin: margin,
+            });
+        }
+        let mut list = DrawList::new();
+        list.push_shaped_text(
+            &shaper.shape("WHiHi"),
+            &atlas,
+            [100.0, 50.0],
+            16.0,
+            4.0,
+            [1.0; 4],
+        );
+        list.translate_from(0, 7.5, -3.0);
+        let mut outer = DrawList::new();
+        outer.push(SdfInstance {
+            kind: SdfKind::Box,
+            position: [0.0, 0.0],
+            size: [1.0, 1.0],
+            color: [1.0; 4],
+            anim: 0,
+        });
+        outer.append_scoped(&list, [20.0, 10.0]);
+        for (l, i) in [(&list, 0usize), (&outer, 1)] {
+            let frame = l.lower();
+            let d = &frame.draws[i];
+            let cells = shader_cells(d, &frame.char_buffer, &atlas);
+            assert_eq!(cells.len(), 5);
+            let (lo, hi) = cells
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), c| (a.min(c.0), b.max(c.1)));
+            assert!(
+                lo < d.pos[0] && hi > d.pos[0] + d.size[0],
+                "the cells overhang the box"
+            );
+            assert!(
+                d.clip[0] <= lo && d.clip[2] >= hi,
+                "{:?} holds {lo}..{hi}",
+                d.clip
+            );
+            assert!(
+                d.clip[0] > lo - 7.0 && d.clip[2] < hi + 7.0,
+                "and is tight: {:?}",
+                d.clip
+            );
+            assert!(d.clip[1] <= d.pos[1] && d.clip[3] >= d.pos[1] + d.size[1]);
+        }
     }
 
     #[cfg(feature = "shaper")]
@@ -2501,9 +2717,23 @@ mod tests {
         assert_eq!(list.instance_clip(1), Some(viewport));
         assert_eq!(list.instance_clip(2), None, "the scope closed as usual");
         let frame = list.lower();
-        assert_eq!(frame.draws[0].clip, [10.0, 10.0, 60.0, 60.0]);
-        assert_eq!(frame.draws[1].clip, [10.0, 10.0, 60.0, 60.0]);
-        assert_eq!(frame.draws[2].clip, SdfDrawCmd::NO_CLIP);
+        for (i, scope) in [
+            [10.0, 10.0, 60.0, 60.0],
+            [10.0, 10.0, 60.0, 60.0],
+            SdfDrawCmd::NO_CLIP,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                frame.draws[i].clip,
+                folded(scope, &frame.draws[i], &frame.param_bank)
+            );
+        }
+        assert!(
+            frame.draws[1].clip[0] >= frame.draws[1].clip[2],
+            "the box at (100, 100) misses the viewport: its clip admits nothing"
+        );
     }
 
     /// Plan test 3: The offset moves every point an instance has, wherever it is kept:
@@ -4014,8 +4244,15 @@ mod tests {
 
     #[test]
     fn a_list_without_paths_lowers_to_the_same_bytes_as_before_paths() {
-        let frame = every_existing_kind().lower();
+        let list = every_existing_kind();
+        let mut frame = list.lower();
         assert_eq!(frame.draws.len(), 8);
+        // Since the frame cost plan's section 4 each clip also holds the
+        // command's bound; the digest is of the frame with the scopes' own
+        // clips, which is every byte the digest was recorded over.
+        for (d, c) in frame.draws.iter_mut().zip(list.instance_clips()) {
+            d.clip = c.to_wire();
+        }
         // Recorded at 1ca7dfb, before SdfKind::PathFill existed.
         assert_eq!(
             frame_digest(&frame),
@@ -4097,11 +4334,15 @@ mod tests {
         let frame = list.lower();
         let (boxed, path, raised) = (frame.draws[0], frame.draws[1], frame.draws[2]);
         assert_eq!(path.xform, boxed.xform);
-        assert_eq!(path.clip, boxed.clip);
+        assert_eq!(list.instance_clip(1), list.instance_clip(0));
         assert_ne!(path.xform[0], 0.0);
         assert_eq!(path.xform[1], 0.0);
         assert_eq!(raised.xform[1], XFORM_RAISED);
-        assert_eq!(raised.clip, SdfDrawCmd::NO_CLIP);
+        assert_eq!(list.instance_clip(2), None);
+        assert_eq!(
+            raised.clip,
+            folded(SdfDrawCmd::NO_CLIP, &raised, &frame.param_bank)
+        );
     }
 
     #[test]
