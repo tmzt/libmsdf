@@ -921,3 +921,35 @@ Small departures needed to make steps 1 and 2 work:
    `s23_screens.morph` is left out because two renders of the same build
    differ (its thumbnails load asynchronously); `background.morph` is kept.
    flankr and flankr-persistent-services have no headless render command.
+
+## 2026-12-12 23:38 EST — frame cost, step 3: small departures
+
+Plan: docs/design/20261212_01_FRAME_COST_PLAN.md (In implementation),
+step 3 (section 4). Small departures needed to keep every baseline pixel
+identical:
+
+1. Raised boxes, slabs, per-corner slabs and circles (`xform.y` at least
+   0.5) get no bound and keep their clip. The shader blends their drop
+   shadow at every pixel of the clip, at zero alpha far from the shape,
+   and `blend_over` with a zero-alpha source still recomputes
+   `rgb * a / a`; skipping those blends moved 1 to 83 pixels by 1/255 in
+   libmsdf's golden scenes. Felt's five dumped screens hold none of them.
+2. An outline's bound grows by half its stroke width (`params.z`), which
+   the shader draws centred on the box edge; section 4 listed the outline
+   with the plain box.
+3. An MSDF text run is bounded horizontally by its glyph cells' measured
+   extent rather than the run's line box. `pos.x + size.x` is not the
+   cells' extent (the shader lays cells out from the advance table, not
+   from `size.x`), so `DrawList::push_shaped_text` records the extent in a
+   private side channel and `conservative_bounds` takes it as a third
+   argument, `text_x: Option<[f32; 2]>`. A run without it is bounded
+   vertically only. Bitmap text gets no bound.
+4. `conservative_bounds` returns `Option<[f32; 4]>`: `None` (no bound) for
+   the cases above, unknown types and degenerate values. Every bound also
+   grows by 1 + 1e-4 of its largest coordinate, for the difference between
+   the CPU's and the shader's arithmetic.
+5. The baselines for Felt and ShotToss were re-rendered in
+   `out/frame_cost/20261212_04_pinned_baselines/`: Felt from a worktree
+   pinned at Felt 95aad29 (Felt is changing under a separate plan), and
+   ShotToss with an empty `--root`, as its desktop build otherwise walks
+   `~/Pictures` and what it finds by frame 5 is a race (commit 42e5450).
