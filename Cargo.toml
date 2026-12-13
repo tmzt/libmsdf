@@ -82,6 +82,12 @@ fonts-ofl-terminal = ["font-ofl-noto-sans-mono", "font-ofl-noto-terminal-symbols
 name = "bake_atlas"
 required-features = ["cpu-bake"]
 
+# The frame cost plan's golden scenes (docs/design/20261212_01_FRAME_COST_PLAN.md,
+# step 2): text is shaped from the TTF under fonts/.
+[[example]]
+name = "golden_scenes"
+required-features = ["shaper"]
+
 [build-dependencies]
 naga = { version = "30.0.1", features = ["wgsl-in"] }
 
