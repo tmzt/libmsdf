@@ -898,3 +898,26 @@ proposes measurement first, then bounds folded into each command's clip,
 culling and screen-tile binning with compositing kept exact, a quads
 prototype only as a fallback, and caches only where measured. No code until
 the owner approves it.
+
+## 2026-12-12 22:58 EST — frame cost, steps 1 and 2: small departures
+
+Plan: docs/design/20261212_01_FRAME_COST_PLAN.md (In implementation).
+Small departures needed to make steps 1 and 2 work:
+
+1. Step 1: `GpuSdfRenderer::read_gpu_time_ms` takes the queue and resolves
+   the pass's timestamps in a submission of its own. Resolved in the
+   pass's own command buffer, Metal on the M4 returned the previous pass's
+   end sample (end before begin).
+2. Step 1: the census's second screen, the drill over the Hex Intro, no
+   longer exists in Felt (the hexes 10 to 15 amendments moved the lesson
+   behind Show me how). Its stand-in is the counting area at step 5 checked
+   with marks; the deck view is the counting area at step 5.
+3. Step 2: the baselines are kept under libmsdf's own
+   `out/frame_cost/20261212_02_baselines/` rather than each app's `out/`,
+   so that this round writes nothing into another repository. Each app is
+   rendered from a copy of its source patched to the local libmsdf.
+4. Step 2: libcontrols has no examples; its renders are the drawer GPU
+   test's evidence images (`LIBCONTROLS_EVIDENCE`). ShotToss's
+   `s23_screens.morph` is left out because two renders of the same build
+   differ (its thumbnails load asynchronously); `background.morph` is kept.
+   flankr and flankr-persistent-services have no headless render command.
