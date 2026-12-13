@@ -953,3 +953,21 @@ identical:
    pinned at Felt 95aad29 (Felt is changing under a separate plan), and
    ShotToss with an empty `--root`, as its desktop build otherwise walks
    `~/Pictures` and what it finds by frame 5 is a race (commit 42e5450).
+
+## 2026-12-12 23:55 EST — frame cost, step 4: what lowering can cull
+
+Plan: docs/design/20261212_01_FRAME_COST_PLAN.md (In implementation),
+step 4 (section 5). Departure needed to make the step work:
+
+1. Lowering culls only commands whose bound-in-clip is empty. Section 5
+   also drops commands "wholly outside the target", but `DrawList::lower`
+   and `lower_with` are not given the target, so they cannot. On Felt's
+   board at hex 11 every command lowering could cull already draws
+   something, and the 11 the model counted are wholly above the screen:
+   the board still lowers to 271 commands, and step 4's **Done when:**
+   (260 or fewer) does not hold. Giving lowering the target is an
+   interface change (and a change in Felt), so it is not made here. The
+   step 5 binning puts a command whose clip misses the target in no tile,
+   so no pixel visits it; only its upload remains.
+2. The culled count is not written to frame dumps (`FrameDump` reads it
+   back as 0); the dump format is unchanged.
