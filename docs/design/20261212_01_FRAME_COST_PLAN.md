@@ -427,3 +427,12 @@ choices to the owner.
    it mentions are none this round.
 4. **Targets as written.** Section 10's targets stand: under 16 ms of GPU
    time on the S23 for every Felt screen of section 2, aimed at 8 ms.
+
+## Amendment — 2026-12-12 21:24 EST: the owner's answer to section 12's question 5
+
+The owner answered question 5: yes. Felt makes section 13's changes now,
+ahead of libmsdf, because it will want them anyway. They are Felt's work,
+in Felt's repository and recorded in its CHANGES.md, and no step of this
+plan depends on them. Step 1 measures Felt as it is when step 1 runs, so
+section 2's figures, which were taken before these changes, stay as the
+census they were.
