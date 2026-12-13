@@ -398,3 +398,32 @@ From Felt's census; any app can do the same:
    has released on it, and Felt's ad-debug build on the S23 logs no frame
    over 16 ms of GPU time across the board, a hex's table and the deck
    view.
+
+## Amendment — 2026-12-12 21:15 EST: the owner's answers to section 12's questions 1 to 4
+
+The owner answered section 12's first four questions. Question 5, whether
+Felt makes section 13's changes ahead of libmsdf, stays open. This
+amendment replaces the parts of sections 7, 9, 10 and 14 that left these
+choices to the owner.
+
+1. **Tiles first.** Section 6's screen tiles are built first. Section 7's
+   per-command quads stay a fallback, built only if step 5 misses 16 ms
+   (step 6, unchanged).
+2. **0.8.0, Breaking.** The release of sections 4 to 6 is 0.8.0 and is
+   marked **Breaking** in VERSIONS.md. No pixel is meant to move, but a
+   frame's cost, `SdfFrame`'s contents and the renderer's performance
+   characteristics change. So each app opts in by bumping its dependency
+   to 0.8, not by taking a compatible update. Step 8's entry names both
+   changes: `SdfFrame`'s contents, and the different cost
+   characteristics.
+3. **Dependents this round: libcontrols and Felt.** Step 8 moves
+   libcontrols (its release on 0.8.0) and then Felt. The other dependents
+   in section 9's table, and the vendored copies in highbay, NoblesKeep,
+   sigilweaver and tinytrowel, do not move this round. Each moves when it
+   is next worked on, as its own bump.
+   Step 2's baselines still cover every dependent that renders headless,
+   so that steps 3 to 5 prove no pixel moves anywhere. Step 8's
+   **Done when:** is unchanged, and the "other dependents the owner names"
+   it mentions are none this round.
+4. **Targets as written.** Section 10's targets stand: under 16 ms of GPU
+   time on the S23 for every Felt screen of section 2, aimed at 8 ms.
