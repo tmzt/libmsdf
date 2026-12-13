@@ -22,6 +22,9 @@
 #   CARGO_TARGET_DIR  shared by every build, so wgpu and the other common
 #                     dependencies build once (default: $WORK/target)
 #   SRC               where the apps are checked out (default: $HOME/src)
+#   FELT_SRC          the Felt checkout to render (default: $SRC/Felt); point
+#                     it at a worktree pinned to one commit so Felt's own
+#                     changes do not show up as pixel differences
 #   MIN_FREE_KB       a build is skipped, and the app listed as "not built:
 #                     disk space", when / has less free (default: 1 GiB)
 
@@ -29,6 +32,7 @@ set -euo pipefail
 
 LIBMSDF="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${SRC:-$HOME/src}"
+FELT_SRC="${FELT_SRC:-$SRC/Felt}"
 WORK="${WORK:-${TMPDIR:-/tmp}/frame-cost-goldens}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORK/target}"
 MIN_FREE_KB="${MIN_FREE_KB:-1048576}"
@@ -104,7 +108,7 @@ felt_run() {
 
 render_felt() {
   local out="$1/felt" dir
-  dir="$(copy_app felt "$SRC/Felt" Cargo.toml)"
+  dir="$(copy_app felt "$FELT_SRC" Cargo.toml)"
   # Felt names adsim by a path relative to its checkout.
   sed -i '' "s#adsim = { path = \"../adsim\" }#adsim = { path = \"$SRC/adsim\" }#" "$dir/Cargo.toml"
   mkdir -p "$out"
@@ -147,11 +151,14 @@ render_highbay_nx_rebuild() { render_baychat "$1" highbay_nx_rebuild highbay-nx-
 render_shottoss() {
   local out="$1/shottoss" dir
   dir="$(copy_app shottoss "$SRC/ShotToss" Cargo.toml)"
-  mkdir -p "$out"
+  # Without --root the desktop build walks ~/Pictures, and how much of it
+  # is found by frame 5 is a race: give it an empty root instead.
+  mkdir -p "$out" "$WORK/shottoss-empty-root"
   (
     cd "$dir"
     cargo run --release -q -p shottoss --bin shottoss-desktop --features script -- \
       --morph-script app/tests/scripts/background.morph --morph-out "$out/background" \
+      --root "$WORK/shottoss-empty-root" \
       >"$out/background.log" 2>&1
   )
 }
