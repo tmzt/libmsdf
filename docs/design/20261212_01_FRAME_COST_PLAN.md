@@ -446,3 +446,30 @@ or caching). This commit is step 1's. The status is now
 only on the owner's explicit instruction, and departures are recorded in
 CHANGES.md (Rule 1.7). Section 11 stays a living section: each run is
 appended as an amendment.
+
+## Amendment — 2026-12-12 22:31 EST: section 11, step 1 on the Mac
+
+A step 1 run, the desktop half. The S23 half (Felt's ad-debug build with
+the GPU timestamps of step 1) is to be added by the owner; until then
+step 1's **Done when:** does not hold. Evidence:
+`out/frame_cost/20261212_01_step1_felt_dumps/` and `out/frame_cost/log.md`.
+
+Felt at 95aad29 (after its own section 13 changes), libmsdf at 17e2767,
+1080 x 2316 px at scale 2.8125, the frame as Felt's shell renders it.
+The census's "drill over the Hex Intro" no longer exists in Felt; its
+stand-in is the counting area at step 5 checked with marks, the heaviest
+moment. Model figures from `frame_cost`, GPU time from `frame_time` (Apple
+M4, Metal, median of 30):
+
+| Screen | Commands | Visits (G) | Evals today (G) | In bounds (G) | Tiles 16 (G) | Tiles 32 (G) | M4 GPU (ms) | S23 GPU (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Board at hex 11 | 271 | 0.678 | 0.572 | 0.027 | 0.031 | 0.035 | 53.3 | to be added |
+| Counting area, step 5 checked (stand-in for the drill) | 503 | 1.258 | 0.874 | 0.024 | 0.031 | 0.036 | 88.2 | to be added |
+| Hex Intro | 197 | 0.493 | 0.369 | 0.023 | 0.027 | 0.031 | 35.5 | to be added |
+| Table, hand 1, betting | 215 | 0.538 | 0.408 | 0.015 | 0.018 | 0.022 | 39.2 | to be added |
+| Table, counting area (the deck view) | 468 | 1.171 | 0.785 | 0.020 | 0.025 | 0.031 | 80.1 | to be added |
+
+On the M4 the evaluations divided by the GPU time give 9.8 to 10.7 G
+evaluations a second (section 2's S23 figure is 1.17 G). CPU per frame on
+the M4 (draw, flush and `lower_with`, release): 500 to 1,454 us, of which
+`lower_with` is 1 to 8 us.
