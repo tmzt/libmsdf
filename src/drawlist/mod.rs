@@ -473,6 +473,10 @@ pub struct SdfFrame {
     pub draws: Vec<SdfDrawCmd>,
     pub char_buffer: Vec<u32>,
     pub param_bank: Vec<[f32; 4]>,
+    /// Instances lowering dropped because no pixel can pass their clip
+    /// once their bound is folded in (frame cost plan, section 5): they are
+    /// not in `draws`, so they are neither uploaded nor visited.
+    pub culled: u32,
 }
 
 /// Retained draw list: instances + packed text chars + aux params.
@@ -1805,6 +1809,7 @@ impl DrawList {
         );
 
         let mut draws = Vec::with_capacity(self.instances.len());
+        let mut culled = 0u32;
         let mut param_bank: Vec<[f32; 4]> = Vec::new();
         let mut paths_dropped = 0usize;
 
@@ -2001,6 +2006,18 @@ impl DrawList {
                 };
                 cmd.clip = clip.intersect(bound).to_wire();
             }
+            // Section 5: a clip no pixel can pass (min-inclusive,
+            // max-exclusive) draws nothing; leave the command out. A NaN
+            // clip is not empty here and is kept.
+            if (ClipRect {
+                min: [cmd.clip[0], cmd.clip[1]],
+                max: [cmd.clip[2], cmd.clip[3]],
+            })
+            .is_empty()
+            {
+                culled += 1;
+                continue;
+            }
             draws.push(cmd);
         }
 
@@ -2015,6 +2032,7 @@ impl DrawList {
             draws,
             char_buffer,
             param_bank,
+            culled,
         }
     }
 }
@@ -2717,23 +2735,54 @@ mod tests {
         assert_eq!(list.instance_clip(1), Some(viewport));
         assert_eq!(list.instance_clip(2), None, "the scope closed as usual");
         let frame = list.lower();
-        for (i, scope) in [
-            [10.0, 10.0, 60.0, 60.0],
-            [10.0, 10.0, 60.0, 60.0],
-            SdfDrawCmd::NO_CLIP,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert_eq!(
-                frame.draws[i].clip,
-                folded(scope, &frame.draws[i], &frame.param_bank)
-            );
-        }
-        assert!(
-            frame.draws[1].clip[0] >= frame.draws[1].clip[2],
-            "the box at (100, 100) misses the viewport: its clip admits nothing"
+        // Both appended boxes miss the viewport (one ends at 5, the other
+        // starts at 100): their clips admit nothing, so lowering culls them
+        // (frame cost plan, section 5). The box after the scope is kept.
+        assert_eq!(frame.culled, 2);
+        assert_eq!(frame.draws.len(), 1);
+        assert_eq!(frame.draws[0].pos, [1.0, 1.0]);
+        assert_eq!(
+            frame.draws[0].clip,
+            folded(SdfDrawCmd::NO_CLIP, &frame.draws[0], &frame.param_bank)
         );
+    }
+
+    /// Frame cost plan, section 5: an instance whose bound misses its clip
+    /// is dropped at lowering and counted; the others keep their order.
+    #[test]
+    fn instances_that_cannot_draw_are_culled_in_order() {
+        let mut list = DrawList::new();
+        list.push(box_at([0.0, 0.0]));
+        list.push_clip([200.0, 200.0], [50.0, 50.0]);
+        list.push(box_at([10.0, 10.0])); // outside the scope: culled
+        list.push(box_at([210.0, 210.0])); // inside: kept
+        list.push_clip_end();
+        list.push_clip([30.0, 30.0], [0.0, 10.0]);
+        list.push(box_at([30.0, 30.0])); // a zero-width scope: culled
+        list.push_clip_end();
+        list.push(box_at([40.0, 40.0]));
+        let frame = list.lower();
+        assert_eq!(frame.culled, 2);
+        let kept: Vec<[f32; 2]> = frame.draws.iter().map(|d| d.pos).collect();
+        assert_eq!(kept, vec![[0.0, 0.0], [210.0, 210.0], [40.0, 40.0]]);
+        // Nothing culled when every instance can draw.
+        let mut all = DrawList::new();
+        all.push(box_at([0.0, 0.0]));
+        all.push(box_at([500.0, 500.0]));
+        let frame = all.lower();
+        assert_eq!((frame.culled, frame.draws.len()), (0, 2));
+    }
+
+    /// A raised box has no bound (its shadow blends everywhere in its clip),
+    /// so it is culled only when its clip itself admits nothing.
+    #[test]
+    fn a_raised_box_is_culled_only_by_an_empty_clip() {
+        let mut list = DrawList::new();
+        list.push_clip([200.0, 200.0], [50.0, 50.0]);
+        list.push_fill(box_at([0.0, 0.0]), Elevation::Raised);
+        list.push_clip_end();
+        let frame = list.lower();
+        assert_eq!((frame.culled, frame.draws.len()), (0, 1));
     }
 
     /// Plan test 3: The offset moves every point an instance has, wherever it is kept:

@@ -481,6 +481,7 @@ pub fn lower_stream_with_cell_box(
         draws,
         char_buffer,
         param_bank: Vec::new(),
+        culled: 0,
     }
 }
 
