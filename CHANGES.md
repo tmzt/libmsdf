@@ -1027,3 +1027,7 @@ untiled against libmsdf 0aeb037 (step 4, no tile code) on the same
 backend. The app baselines were checked on Metal only, and MoltenVK runs
 on Metal underneath, so the S23 remains the check on a native Vulkan
 driver.
+
+## 2026-12-13 00:37 EST — frame cost plan step 8 released before step 5's S23 condition holds
+
+Plan `docs/design/20261212_01_FRAME_COST_PLAN.md`, step 8. On the owner's instruction of 2026-12-13 ("bump and push libmsdf, bump to next breaking version so current users stay on non-tiled mode until tested with it"), 0.8.0 is tagged and pushed now. Step 5's **Done when** (every Felt screen under 16 ms of GPU time on the S23) does not yet hold. Felt on the S23 with these tiles, charging at thermal status 1, measured 40.6 to 42.1 ms on the board and 62.8 to 63.6 ms on a Hex Intro, down from 901 to 906 ms and 416 to 420 ms (Felt's out/poker/20261213_02_phone_tiles). Step 6 (the quads prototype) and step 8's own **Done when** stay open. Being a breaking release, 0.8.0 leaves every dependent on 0.7.x until it bumps its dependency, so no dependent changes until it is tested with tiles. Step 8's dependent moves (libcontrols, then Felt) are separate work.
