@@ -971,3 +971,46 @@ step 4 (section 5). Departure needed to make the step work:
    so no pixel visits it; only its upload remains.
 2. The culled count is not written to frame dumps (`FrameDump` reads it
    back as 0); the dump format is unchanged.
+
+## 2026-12-13 00:10 EST — frame cost, step 5: small departures
+
+Plan: docs/design/20261212_01_FRAME_COST_PLAN.md (In implementation),
+step 5 (section 6). Small departures needed to make the step work:
+
+1. Binning happens in the renderer, per render call
+   (`gpu/tiles.rs`, called from the one render body every path shares),
+   not at lowering: the tile grid needs the target's size and scale, which
+   lowering is not given. The shader does what section 6 says with it.
+2. The tile words are whole numbers stored as `f32` and read back with
+   `u32(f)`, not bitcast: a bitcast stores small integers as denormal
+   floats, which a GPU may flush to zero. Every word is below 2^21 (the
+   array holds at most 2^20 words), so the floats are exact.
+3. The param bank buffer grows by those 2^20 words (4 MiB) after its 4,096
+   rows. The shader's five `arrayLength(&param_bank)` guards become a
+   constant of 4,096 rows, so each guard accepts and rejects exactly what
+   it did when the buffer was 4,096 rows long, and `upload_params` caps at
+   `PARAM_BANK_CAPACITY` rather than the buffer's size.
+4. A command is binned by its clip grown by the lo-fi amount (the shader
+   tests the distorted pixel but finds its tile from the undistorted one)
+   and by one pixel for rounding; a NaN clip goes in every tile, an empty
+   one in none. When the bins do not fit, the tile edge doubles up to 256,
+   and past that the frame is drawn untiled.
+5. The text skip is left out. The horizontal reject is the glyph cells'
+   exact extent folded into the clip in step 3. Stopping at the first cell
+   right of the pixel is not exact: a run's cursor can move left (each
+   char's advance delta reaches down to -128 px), so a later glyph can still
+   cover the pixel, and the "one shape" rule needs every covering glyph.
+   Skipping cells left of the pixel is already the shader's per-glyph cell
+   test. Making the stop exact needs a per-run flag that its cells are laid
+   left to right, which is a wire change; it is not made.
+6. `GpuSdfRenderer::set_tile_px` (and `tile_px`) are new; the default edge
+   is 32. On the M4 the GPU times at 16 and 32 are within run-to-run
+   noise of each other, and the render call (binning included) costs 34
+   to 75 us of CPU a frame at 32 against 81 to 228 us at 16, across runs.
+   The S23 times may change the default.
+   `set_tile_px(0)` draws untiled; the untiled loop is about 20% slower on
+   the M4 than before this step (the board 14.3 ms against 12.0), from the
+   per-command branch on whether the frame is tiled.
+7. `frame_time` takes `--tile T` and prints the CPU time of the render
+   call. The pixel checks ran on Metal only: the Mac has no Vulkan
+   adapter, and the S23 (Vulkan) is the owner's to run.
