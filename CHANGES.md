@@ -1038,3 +1038,11 @@ Plan: `docs/design/20261223_01_LINEAR_GRADIENT_FILL_PLAN.md`, approved by the ow
 
 - **The dither's pixel (section 4).** The plan dithers on `pixel`, which `fs_main` derives from `in.uv`. That is in logical pixels, so on a 3× screen one dither cell would cover 3 × 3 device pixels. The shader uses the fragment's device position `in.position.xy` instead, so the dither is per device pixel.
 - **A full bank (section 3.4).** When `param_bank` has fewer than three entries left (`PARAM_BANK_CAPACITY`, 4096), a gradient instance is drawn as a plain fill of its two stops' midpoint. Lowering logs one warning per frame, as it does for dropped paths. The plan did not say what happens then.
+
+## 2026-12-23 01:59 EST — linear gradient fills, step 2: test 2's limit
+
+Plan: `docs/design/20261223_01_LINEAR_GRADIENT_FILL_PLAN.md`, section 5, test 2. The plan has adjacent rows differ by no more than 3/255. Red to blue over the plan's 100-px box has to change 2.55/255 per row, and adding the dither's ±0.5/255 and rounding gives differences of 4/255 in a correct gradient. The test now checks what it was meant to:
+- every row of the middle column is within 2/255 of the ideal ramp;
+- adjacent rows differ by no more than the ramp's slope plus 2/255.
+
+A gradient drawn as 24 strips jumps about 10/255 at each strip's edge, so it still fails.
