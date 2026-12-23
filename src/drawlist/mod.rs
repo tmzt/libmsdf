@@ -479,6 +479,38 @@ pub struct SdfFrame {
     pub culled: u32,
 }
 
+/// A two-stop linear colour gradient, in the same logical-pixel space as
+/// the instance it fills, before any open rotation (it turns with the
+/// shape). Pixels before `from` take `colors[0]` and pixels past `to` take
+/// `colors[1]`; between them, the colour is mixed along the axis from
+/// `from` to `to`. Colours are straight RGBA, 0.0 to 1.0, like
+/// [`SdfInstance::color`]. Filled with [`DrawList::push_fill_gradient`]
+/// (linear gradient fills plan).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinearGradient {
+    pub from: [f32; 2],
+    pub to: [f32; 2],
+    pub colors: [[f32; 4]; 2],
+}
+
+impl LinearGradient {
+    /// From the top of `pos`/`size` to its bottom: `top` to `bottom`.
+    pub fn vertical(pos: [f32; 2], size: [f32; 2], top: [f32; 4], bottom: [f32; 4]) -> Self {
+        Self {
+            from: pos,
+            to: [pos[0], pos[1] + size[1]],
+            colors: [top, bottom],
+        }
+    }
+
+    fn translate(&mut self, dx: f32, dy: f32) {
+        self.from[0] += dx;
+        self.from[1] += dy;
+        self.to[0] += dx;
+        self.to[1] += dy;
+    }
+}
+
 /// Retained draw list: instances + packed text chars + aux params.
 #[derive(Clone, Debug, Default)]
 pub struct DrawList {
@@ -552,6 +584,17 @@ pub struct DrawList {
     /// What [`DrawList::push`] records in `instance_text`: set by
     /// `push_shaped_text` for its one push.
     pending_text: Option<TextCells>,
+    /// The gradients [`DrawList::push_fill_gradient`] pushed, one per
+    /// instance that has one.
+    gradients: Vec<LinearGradient>,
+    /// Parallel to `instances` like `instance_text`: `0` for a plain fill,
+    /// or the 1-based index into `gradients` of the instance's gradient.
+    /// Read by lowering only while it lines up with `instances` (a caller
+    /// can push into `instances` directly).
+    instance_gradients: Vec<u32>,
+    /// What [`DrawList::push`] records in `instance_gradients`: set by
+    /// `push_fill_gradient` for its one push.
+    pending_gradient: u32,
 }
 
 /// Where a text run's glyph cells reach horizontally, measured when it was
@@ -590,6 +633,9 @@ impl DrawList {
         self.pending_atlas = AtlasId::default();
         self.instance_text.clear();
         self.pending_text = None;
+        self.gradients.clear();
+        self.instance_gradients.clear();
+        self.pending_gradient = 0;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -626,6 +672,8 @@ impl DrawList {
         self.instance_clips.push(self.active_clip());
         self.instance_atlas.push(self.pending_atlas);
         self.instance_text.push(self.pending_text.take());
+        self.instance_gradients
+            .push(std::mem::take(&mut self.pending_gradient));
         self.instances.push(instance);
     }
 
@@ -728,6 +776,15 @@ impl DrawList {
             clip.max[0] += dx;
             clip.max[1] += dy;
         }
+        // A gradient is in its instance's own space and owned by that one
+        // instance, so it moves with it, once.
+        if let Some(ids) = self.instance_gradients.get(start..) {
+            for &g in ids {
+                if g != 0 {
+                    self.gradients[(g - 1) as usize].translate(dx, dy);
+                }
+            }
+        }
         self.translate_transforms_from(start, dx, dy);
     }
 
@@ -815,6 +872,30 @@ impl DrawList {
         self.instance_clips.extend_from_slice(&other.instance_clips);
         self.instance_atlas.extend_from_slice(&other.instance_atlas);
         self.instance_text.extend_from_slice(&other.instance_text);
+        self.append_gradients(other, [0.0, 0.0]);
+    }
+
+    /// `other`'s gradients onto this list's bank, moved by `offset`, and its
+    /// instances' ids rebased onto them (for [`DrawList::append_from`] and
+    /// [`DrawList::append_scoped`]).
+    fn append_gradients(&mut self, other: &DrawList, offset: [f32; 2]) {
+        // Keep the side channel lined up with the instances already here.
+        let have = self.instances.len() - other.instances.len();
+        self.instance_gradients.resize(have, 0);
+        let base = self.gradients.len() as u32;
+        self.gradients.extend(other.gradients.iter().map(|g| {
+            let mut g = *g;
+            g.translate(offset[0], offset[1]);
+            g
+        }));
+        let ids = &other.instance_gradients;
+        self.instance_gradients
+            .extend(
+                (0..other.instances.len()).map(|i| match ids.get(i).copied().unwrap_or(0) {
+                    0 => 0,
+                    g => g + base,
+                }),
+            );
     }
 
     /// **Splice a separately recorded list onto the end of this one as if its
@@ -993,6 +1074,7 @@ impl DrawList {
             .extend_from_slice(&other.instance_elevation);
         self.instance_atlas.extend_from_slice(&other.instance_atlas);
         self.instance_text.extend_from_slice(&other.instance_text);
+        self.append_gradients(other, offset);
     }
 
     /// The third thing a translated instance's geometry lives in: the rotation
@@ -1086,6 +1168,35 @@ impl DrawList {
         if let Some(last) = self.instance_elevation.last_mut() {
             *last = elevation;
         }
+    }
+
+    /// Fill `instance` with `gradient` at `elevation`, as
+    /// [`DrawList::push_fill`] does with a single colour (linear gradient
+    /// fills plan). `instance.color`'s alpha multiplies both stops' alpha,
+    /// and its RGB is ignored. Only [`SdfKind::Box`], [`SdfKind::RoundedBox`]
+    /// and [`SdfKind::Circle`] take a gradient: any other kind is pushed with
+    /// `push_fill` unchanged, after a `debug_assert!` that names it.
+    /// `from == to` fills with `colors[1]`.
+    pub fn push_fill_gradient(
+        &mut self,
+        instance: SdfInstance,
+        gradient: LinearGradient,
+        elevation: Elevation,
+    ) {
+        let takes = matches!(
+            instance.kind,
+            SdfKind::Box | SdfKind::RoundedBox { .. } | SdfKind::Circle
+        );
+        debug_assert!(
+            takes,
+            "push_fill_gradient: {:?} takes no gradient (only Box, RoundedBox and Circle)",
+            instance.kind
+        );
+        if takes {
+            self.gradients.push(gradient);
+            self.pending_gradient = self.gradients.len() as u32;
+        }
+        self.push_fill(instance, elevation);
     }
 
     /// Fill `path` with `color` at `elevation`, by the **even-odd** rule: two
@@ -4309,6 +4420,116 @@ mod tests {
             "{:#x}",
             frame_digest(&frame)
         );
+    }
+
+    /// Linear gradient fills plan, test 5: a list with no gradient lowers
+    /// to the bytes it did at e75b676, before gradients existed (the same
+    /// digest as the test above).
+    #[test]
+    fn a_list_without_gradients_lowers_to_the_same_bytes_as_before_gradients() {
+        let list = every_existing_kind();
+        let mut frame = list.lower();
+        for (d, c) in frame.draws.iter_mut().zip(list.instance_clips()) {
+            d.clip = c.to_wire();
+        }
+        assert_eq!(frame_digest(&frame), 0xe108_bf90_de64_ed8b);
+        assert!(list.instance_gradients.iter().all(|&g| g == 0));
+    }
+
+    fn gradient_box(x: f32, y: f32) -> (SdfInstance, LinearGradient) {
+        let inst = SdfInstance {
+            kind: SdfKind::RoundedBox { radius: 6.0 },
+            position: [x, y],
+            size: [80.0, 40.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            anim: 0,
+        };
+        let g = LinearGradient::vertical(
+            [x, y],
+            [80.0, 40.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+        );
+        (inst, g)
+    }
+
+    /// Two panes, each a plain box and a gradient box, drawn at `at`.
+    fn gradient_pane(list: &mut DrawList, at: [f32; 2]) {
+        list.push(SdfInstance {
+            kind: SdfKind::Box,
+            position: at,
+            size: [10.0, 10.0],
+            color: [0.0, 1.0, 0.0, 1.0],
+            anim: 0,
+        });
+        let (inst, g) = gradient_box(at[0] + 20.0, at[1]);
+        list.push_fill_gradient(inst, g, Elevation::Flat);
+    }
+
+    /// Test 6: splices carry gradients, rebased and moved with their
+    /// instances.
+    #[test]
+    fn spliced_and_moved_gradients_match_drawing_them_in_place() {
+        let mut direct = DrawList::new();
+        gradient_pane(&mut direct, [0.0, 0.0]);
+        gradient_pane(&mut direct, [0.0, 100.0]);
+
+        // append_from of two lists drawn in place.
+        let mut a = DrawList::new();
+        gradient_pane(&mut a, [0.0, 0.0]);
+        let mut b = DrawList::new();
+        gradient_pane(&mut b, [0.0, 100.0]);
+        let mut composed = DrawList::new();
+        composed.append_from(&a);
+        composed.append_from(&b);
+        assert_eq!(composed.instances, direct.instances);
+        assert_eq!(composed.gradients, direct.gradients);
+        assert_eq!(composed.instance_gradients, direct.instance_gradients);
+        assert_eq!(composed.instance_gradients, vec![0, 1, 0, 2]);
+
+        // append_scoped of one list drawn at the origin, offset.
+        let mut scoped = DrawList::new();
+        scoped.append_scoped(&a, [0.0, 0.0]);
+        scoped.append_scoped(&a, [0.0, 100.0]);
+        assert_eq!(scoped.instances, direct.instances);
+        assert_eq!(scoped.gradients, direct.gradients);
+        assert_eq!(scoped.instance_gradients, direct.instance_gradients);
+
+        // translate_from of the second pane drawn at the origin.
+        let mut moved = DrawList::new();
+        gradient_pane(&mut moved, [0.0, 0.0]);
+        gradient_pane(&mut moved, [0.0, 0.0]);
+        moved.translate_from(2, 0.0, 100.0);
+        assert_eq!(moved.instances, direct.instances);
+        assert_eq!(moved.gradients, direct.gradients);
+
+        // clear empties the bank.
+        moved.clear();
+        assert!(moved.gradients.is_empty() && moved.instance_gradients.is_empty());
+    }
+
+    /// Test 7: a kind that takes no gradient is refused in debug builds.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "takes no gradient"))]
+    fn a_gradient_on_an_outline_is_refused() {
+        let mut list = DrawList::new();
+        let (_, g) = gradient_box(0.0, 0.0);
+        list.push_fill_gradient(
+            SdfInstance {
+                kind: SdfKind::Outline {
+                    radius: 4.0,
+                    thickness: 2.0,
+                },
+                position: [0.0, 0.0],
+                size: [80.0, 40.0],
+                color: [1.0; 4],
+                anim: 0,
+            },
+            g,
+            Elevation::Flat,
+        );
+        // Release builds draw the plain fill and keep no gradient.
+        assert_eq!(list.instance_gradients, vec![0]);
     }
 
     fn tri(x: f32, y: f32) -> Path {

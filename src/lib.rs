@@ -105,8 +105,8 @@ pub use bundled::{BUNDLED_ATLAS_GLYPH_SIZE, BUNDLED_ATLAS_PX_RANGE};
 pub use bundled::{NOTO_SANS_MONO_BOLD_TTF, NOTO_SANS_MONO_REGULAR_TTF};
 pub use drawlist::{
     AtlasId, AtlasRef, AtlasSet, AtlasSetError, Contour, DrawEffects, DrawList, Elevation,
-    PATH_CUBIC_TOLERANCE, PATH_MAX_SEGMENTS, Path, PathBuilder, PathError, PathSegment, SdfFrame,
-    SdfInstance, SdfKind, SdfRotate, rotate_rect,
+    LinearGradient, PATH_CUBIC_TOLERANCE, PATH_MAX_SEGMENTS, Path, PathBuilder, PathError,
+    PathSegment, SdfFrame, SdfInstance, SdfKind, SdfRotate, rotate_rect,
 };
 pub use font::{
     ATLAS_COLS, ATLAS_FILE_MAJOR, ATLAS_FORMAT_VERSION, ATLAS_FORMAT_VERSION_LINE_BOX,

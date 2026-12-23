@@ -1,7 +1,7 @@
 ---
 title: Linear gradient fills
 date: 2026-12-23
-status: Draft
+status: In implementation
 covers: >
   One additive `DrawList` method, `push_fill_gradient(instance, gradient,
   elevation)`, and one new public type, `LinearGradient`. Together they fill
@@ -252,3 +252,13 @@ not a step of this plan:
    gives. Mixing in linear light would brighten the middle of
    dark-to-light gradients. Kept as is, so a gradient matches plain fills
    and the old strips.
+
+## Amendment — 2026-12-23 01:57 EST: approved; built as 0.8.1
+
+The owner approved this plan on 2026-12-23: "yes, build the gradient plan". It is built as written, in the three steps of section 7, and released as 0.8.1. Its two small departures are recorded in CHANGES.md at this time:
+- the dither uses the device pixel `in.position.xy`;
+- a gradient that finds `param_bank` full is drawn as a plain fill of its midpoint.
+
+## Amendment — 2026-12-23 01:57 EST: implementation started; the plan is immutable
+
+This commit implements step 1. The status is now `In implementation`, and the document changes from here on only on the owner's explicit instruction.
