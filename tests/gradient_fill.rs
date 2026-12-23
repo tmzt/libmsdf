@@ -249,3 +249,58 @@ fn a_gradient_turns_with_its_shape() {
         "across the row: {left:?} then {right:?}"
     );
 }
+
+/// Step 3's evidence: a gradient box beside the same box drawn as 24
+/// clipped strips, the way callers drew gradients before. Written as a PNG
+/// to the folder in `LIBMSDF_GRADIENT_OUT` when it is set; otherwise only
+/// the instance counts are checked.
+#[test]
+fn a_gradient_beside_the_same_box_drawn_as_strips() {
+    let (top, bottom) = ([0.48, 0.29, 0.13, 1.0], [0.24, 0.14, 0.06, 1.0]);
+    let size = [110.0, 100.0];
+    let mut list = DrawList::new();
+    let a = [12.0, 14.0];
+    list.push_fill_gradient(
+        SdfInstance {
+            kind: SdfKind::RoundedBox { radius: 10.0 },
+            position: a,
+            size,
+            color: [1.0; 4],
+            anim: 0,
+        },
+        LinearGradient::vertical(a, size, top, bottom),
+        Elevation::Flat,
+    );
+    let gradient_instances = list.instances.len();
+    let b = [134.0, 14.0];
+    let n = 24;
+    for i in 0..n {
+        let y0 = (b[1] + size[1] * i as f32 / n as f32).round();
+        let y1 = (b[1] + size[1] * (i + 1) as f32 / n as f32).round();
+        let t = (i as f32 + 0.5) / n as f32;
+        let c: [f32; 4] = std::array::from_fn(|k| top[k] + (bottom[k] - top[k]) * t);
+        list.push_clip([b[0] - 2.0, y0], [size[0] + 4.0, y1 - y0]);
+        list.push(SdfInstance {
+            kind: SdfKind::RoundedBox { radius: 10.0 },
+            position: b,
+            size,
+            color: c,
+            anim: 0,
+        });
+        list.push_clip_end();
+    }
+    assert_eq!(gradient_instances, 1);
+    assert_eq!(list.instances.len() - gradient_instances, n);
+    let Ok(dir) = std::env::var("LIBMSDF_GRADIENT_OUT") else {
+        return;
+    };
+    let Some(img) = render(&list) else {
+        eprintln!("no GPU adapter; skipped");
+        return;
+    };
+    let file = std::fs::File::create(format!("{dir}/gradient_vs_strips.png")).unwrap();
+    let mut enc = png::Encoder::new(file, W, H);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(&img).unwrap();
+}
