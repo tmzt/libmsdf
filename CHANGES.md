@@ -1031,3 +1031,10 @@ driver.
 ## 2026-12-13 00:37 EST — frame cost plan step 8 released before step 5's S23 condition holds
 
 Plan `docs/design/20261212_01_FRAME_COST_PLAN.md`, step 8. On the owner's instruction of 2026-12-13 ("bump and push libmsdf, bump to next breaking version so current users stay on non-tiled mode until tested with it"), 0.8.0 is tagged and pushed now. Step 5's **Done when** (every Felt screen under 16 ms of GPU time on the S23) does not yet hold. Felt on the S23 with these tiles, charging at thermal status 1, measured 40.6 to 42.1 ms on the board and 62.8 to 63.6 ms on a Hex Intro, down from 901 to 906 ms and 416 to 420 ms (Felt's out/poker/20261213_02_phone_tiles). Step 6 (the quads prototype) and step 8's own **Done when** stay open. Being a breaking release, 0.8.0 leaves every dependent on 0.7.x until it bumps its dependency, so no dependent changes until it is tested with tiles. Step 8's dependent moves (libcontrols, then Felt) are separate work.
+
+## 2026-12-23 01:55 EST — linear gradient fills: building it, and two departures
+
+Plan: `docs/design/20261223_01_LINEAR_GRADIENT_FILL_PLAN.md`, approved by the owner on 2026-12-23 ("yes, build the gradient plan"). Built in its three steps and released as 0.8.1. Two small departures, needed to make the plan work:
+
+- **The dither's pixel (section 4).** The plan dithers on `pixel`, which `fs_main` derives from `in.uv`. That is in logical pixels, so on a 3× screen one dither cell would cover 3 × 3 device pixels. The shader uses the fragment's device position `in.position.xy` instead, so the dither is per device pixel.
+- **A full bank (section 3.4).** When `param_bank` has fewer than three entries left (`PARAM_BANK_CAPACITY`, 4096), a gradient instance is drawn as a plain fill of its two stops' midpoint. Lowering logs one warning per frame, as it does for dropped paths. The plan did not say what happens then.
