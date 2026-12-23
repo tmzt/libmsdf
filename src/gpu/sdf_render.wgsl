@@ -377,6 +377,17 @@ fn blend_over(dst: vec4<f32>, src: vec4<f32>) -> vec4<f32> {
 
 // ── Fragment shader ──
 
+// The 4x4 Bayer matrix, as a threshold in [0, 1) for pixel `p`.
+fn bayer4(p: vec2<u32>) -> f32 {
+    var m = array<f32, 16>(
+        0.0, 8.0, 2.0, 10.0,
+        12.0, 4.0, 14.0, 6.0,
+        3.0, 11.0, 1.0, 9.0,
+        15.0, 7.0, 13.0, 5.0,
+    );
+    return (m[(p.y % 4u) * 4u + (p.x % 4u)] + 0.5) / 16.0;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let pixel = lofi_distort(in.uv);
@@ -868,10 +879,35 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let ombre_y = clamp((effective_pixel.y - cmd.pos.y) / max(cmd.size.y, 1.0), 0.0, 1.0);
             let ombre_alpha = 1.0 - clamp(cmd.xform.w, 0.0, 1.0)
                 * smoothstep(0.0, 1.0, ombre_y);
-            let fill_alpha = cmd.color.a * anim_alpha * ombre_alpha
+            // Linear gradient fills plan, section 4: a box, rounded box or
+            // circle whose params.w is nonzero names its gradient's three
+            // param_bank entries (1-based); every other command reads 0.
+            var fill_rgb = cmd.color.rgb;
+            var fill_a = cmd.color.a;
+            let grad = bitcast<u32>(cmd.params.w);
+            if ty <= 2u && grad != 0u {
+                let gi = grad - 1u;
+                let ax = param_bank[gi];
+                let c0 = param_bank[gi + 1u];
+                let c1 = param_bank[gi + 2u];
+                let axis = ax.zw - ax.xy;
+                let len2 = max(dot(axis, axis), 1e-6);
+                let t = select(
+                    clamp(dot(effective_pixel - ax.xy, axis) / len2, 0.0, 1.0),
+                    1.0,
+                    dot(axis, axis) < 1e-6,
+                );
+                let c = mix(c0, c1, t);
+                // An ordered 4x4 dither of half an 8-bit step, per device
+                // pixel (CHANGES.md, 2026-12-23), so no bands show.
+                let dth = (bayer4(vec2<u32>(in.position.xy)) - 0.5) / 255.0;
+                fill_rgb = c.rgb + vec3<f32>(dth);
+                fill_a = c.a;
+            }
+            let fill_alpha = fill_a * anim_alpha * ombre_alpha
                 * (1.0 - smoothstep(-0.5 - blur, 0.5 + blur, d));
             if fill_alpha > 0.001 {
-                let shape_color = vec4<f32>(cmd.color.rgb, fill_alpha);
+                let shape_color = vec4<f32>(fill_rgb, fill_alpha);
                 result = blend_over(result, shape_color);
             }
         }

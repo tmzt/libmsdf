@@ -1961,6 +1961,10 @@ impl DrawList {
         // directly).
         let text_cells = (self.instance_text.len() == self.instances.len())
             .then_some(self.instance_text.as_slice());
+        // Gradients likewise, only while their side channel lines up.
+        let gradient_ids = (self.instance_gradients.len() == self.instances.len())
+            .then_some(self.instance_gradients.as_slice());
+        let mut gradients_dropped = 0usize;
 
         for (index, ((((inst, &transform), &elevation), &effects), &clip)) in self
             .instances
@@ -2091,10 +2095,40 @@ impl DrawList {
                 effects.blur_radius.max(0.0),
                 effects.alpha_ombre.clamp(0.0, 1.0),
             ];
+            // Linear gradient fills plan, section 3.3: three bank entries
+            // (the axis, then each stop with the instance's alpha folded
+            // in), named by `params.w`, which these three kinds leave 0.
+            let mut params = params;
+            let mut color = inst.color;
+            let gradient = match (inst.kind, gradient_ids.map(|g| g[index])) {
+                (SdfKind::Box | SdfKind::RoundedBox { .. } | SdfKind::Circle, Some(g))
+                    if g != 0 =>
+                {
+                    self.gradients.get((g - 1) as usize)
+                }
+                _ => None,
+            };
+            if let Some(g) = gradient {
+                let a = inst.color[3];
+                let [c0, c1] = g.colors.map(|c| [c[0], c[1], c[2], c[3] * a]);
+                if param_bank.len() + 3 <= PARAM_BANK_CAPACITY {
+                    let idx = param_bank.len() as u32;
+                    param_bank.push([g.from[0], g.from[1], g.to[0], g.to[1]]);
+                    param_bank.push(c0);
+                    param_bank.push(c1);
+                    params[3] = f32::from_bits(idx + 1);
+                    color = [0.0, 0.0, 0.0, a];
+                } else {
+                    // CHANGES.md, 2026-12-23: a full bank draws the
+                    // stops' midpoint as a plain fill.
+                    gradients_dropped += 1;
+                    color = std::array::from_fn(|i| (c0[i] + c1[i]) * 0.5);
+                }
+            }
             let mut cmd = SdfDrawCmd {
                 pos,
                 size,
-                color: inst.color,
+                color,
                 params,
                 xform,
                 clip: clip.to_wire(),
@@ -2132,6 +2166,12 @@ impl DrawList {
             draws.push(cmd);
         }
 
+        if gradients_dropped > 0 {
+            log::warn!(
+                "[sdf] lower: {gradients_dropped} gradient fill(s) drawn plain, the param bank \
+                 is full ({PARAM_BANK_CAPACITY} entries)"
+            );
+        }
         if paths_dropped > 0 {
             log::warn!(
                 "[sdf] lower: {paths_dropped} filled path(s) dropped, the param bank is full \
