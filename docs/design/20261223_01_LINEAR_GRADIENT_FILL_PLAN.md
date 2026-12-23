@@ -1,7 +1,7 @@
 ---
 title: Linear gradient fills
 date: 2026-12-23
-status: In implementation
+status: Implemented
 covers: >
   One additive `DrawList` method, `push_fill_gradient(instance, gradient,
   elevation)`, and one new public type, `LinearGradient`. Together they fill
@@ -262,3 +262,13 @@ The owner approved this plan on 2026-12-23: "yes, build the gradient plan". It i
 ## Amendment — 2026-12-23 01:57 EST: implementation started; the plan is immutable
 
 This commit implements step 1. The status is now `In implementation`, and the document changes from here on only on the owner's explicit instruction.
+
+## Amendment — 2026-12-23 02:01 EST: implemented
+
+Every step is done and its **Done when:** holds. The status is now `Implemented`.
+
+- **Step 1**, the draw list, in 2ff537f. Tests 5, 6 and 7 pass, and so does the existing suite.
+- **Step 2**, lowering and shader, in 969d6fa. Tests 1 to 4 pass, with test 2's limit as CHANGES.md records (adb5dd9). `golden_render` and the other render tests pass unchanged.
+- **Step 3**, the release, in 4b3da71 and 796354b. 0.8.1 is tagged `v0.8.1` and pushed. The render `out/gradient/20261223_01_gradient_vs_strips/` shows the gradient box with no visible steps, at one instance against 24. It is logged in `out/gradient/log.md` and `docs/RENDERS.md` (17ae438).
+
+The departures are in CHANGES.md: the dither's device pixel and the full-bank fallback (1ea63cf), and test 2's limit (adb5dd9).
