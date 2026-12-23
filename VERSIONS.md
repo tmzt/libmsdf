@@ -379,3 +379,20 @@ compatible update. `libmsdf` and `libmsdf-font` stay in lockstep: both are
 - Added: `drawlist::FrameDump` and `FrameDumpError`, a frame with its
   target size, glyph table and atlas, written and read as bytes
   (`to_bytes`, `from_bytes`), for timing and golden checks.
+
+## 0.8.1 — 2026-12-23 (tag `v0.8.1`)
+
+The linear gradient fills plan (`docs/design/20261223_01_LINEAR_GRADIENT_FILL_PLAN.md`):
+a two-stop linear colour gradient on boxes, rounded boxes and circles,
+mixed per pixel in the shader with a 4×4 dither, in one instance where a
+caller drew 16 to 32 clipped strips before. Strictly additive: every
+existing command lowers to the same bytes. `libmsdf` and `libmsdf-font`
+stay in lockstep, both 0.8.1; `libmsdf-font` has no API change. No
+dependency changed version.
+
+- Added: `LinearGradient { from, to, colors }` and
+  `LinearGradient::vertical(pos, size, top, bottom)`, re-exported at the
+  crate root.
+- Added: `DrawList::push_fill_gradient(instance, gradient, elevation)`, for
+  `SdfKind::Box`, `RoundedBox` and `Circle`. `append_from`,
+  `append_scoped`, `translate_from` and `clear` carry its gradients.
